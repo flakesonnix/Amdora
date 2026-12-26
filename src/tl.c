@@ -1176,10 +1176,10 @@ static int run_interp(void){
             int rm=(insn>>16)&31, cond=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
             uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), r=0;
             bool t=cond_true(cond);
-            if(op2==0) r=t?a:b;                    /* CSEL */
-            else if(op2==1) r=t?b:(a+1);            /* CSINC */
-            else if(op2==2) r=t?b:~a;               /* CSINV */
-            else r=t?b:(uint64_t)(-(int64_t)a);     /* CSNEG */
+            if(op2==0) r=t?a:b;                    /* CSEL: cond ? Rn : Rm */
+            else if(op2==1) r=t?a:(b+1);            /* CSINC: cond ? Rn : Rm+1 */
+            else if(op2==2) r=t?(~a):b;             /* CSINV: cond ? ~Rn : Rm */
+            else r=t?(uint64_t)(-(int64_t)a):b;     /* CSNEG: cond ? -Rn : Rm */
             set_reg(rd,sf,0,r&mask_sz(sf)); cpu.pc=next; continue;
         }
         /* Data-processing 2-source: UDIV/SDIV/LSLV/LSRV/ASRV/RORV */
