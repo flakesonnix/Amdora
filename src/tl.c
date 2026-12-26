@@ -32,6 +32,7 @@
 #include <libkern/OSByteOrder.h>
 #include <sys/mman.h>
 #include <libgen.h>
+#include <pthread.h>
 
 extern long tl_host_call(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
                          uint64_t *stack_args, long n_stack);
@@ -46,8 +47,8 @@ static uint64_t g_max_steps=0;
 static uint64_t align_up(uint64_t v,uint64_t a){ return (v+a-1)&~(a-1); }
 static int64_t sext(uint64_t v,int bits){ if(bits>=64) return (int64_t)v; uint64_t m=1ULL<<(bits-1); return (int64_t)((v^m)-m); }
 
-static sigjmp_buf g_fault_jb; static volatile sig_atomic_t g_fault_armed=0;
-static uint64_t g_fault_addr=0;
+static _Thread_local sigjmp_buf g_fault_jb; static _Thread_local volatile sig_atomic_t g_fault_armed=0;
+static _Thread_local uint64_t g_fault_addr=0;
 static void fault_handler(int sig,siginfo_t*info,void*ctx){
     (void)ctx; if(g_fault_armed){ g_fault_addr=(uint64_t)info->si_addr; siglongjmp(g_fault_jb, sig); }
     _exit(128+sig);
@@ -57,8 +58,11 @@ static void fault_handler(int sig,siginfo_t*info,void*ctx){
 #define MAX_REGIONS 256
 typedef struct{ uint64_t lo,hi; } Region;
 static Region g_regions[MAX_REGIONS]; static int g_nregions=0;
+static pthread_mutex_t g_regions_lock = PTHREAD_MUTEX_INITIALIZER;
 static void add_region(uint64_t lo,uint64_t hi){
+    pthread_mutex_lock(&g_regions_lock);
     if(g_nregions<MAX_REGIONS){ g_regions[g_nregions].lo=lo; g_regions[g_nregions].hi=hi; g_nregions++; }
+    pthread_mutex_unlock(&g_regions_lock);
 }
 static bool in_regions(uint64_t a,uint64_t sz){
     for(int i=0;i<g_nregions;i++) if(a>=g_regions[i].lo && a+sz<=g_regions[i].hi && a+sz>=a) return true;
@@ -66,7 +70,7 @@ static bool in_regions(uint64_t a,uint64_t sz){
 }
 /* guest memory access. Validated fast-path for our mappings; other pointers (e.g. host
  * malloc results handed back to the guest) are attempted and recovered via SIGSEGV jmp. */
-static uint64_t g_cur_pc=0;
+static _Thread_local uint64_t g_cur_pc=0;
 static bool mem_ok(uint64_t a,uint64_t sz){ return in_regions(a,sz); }
 #define CHECK_MEM(addr,sz) do{ if(!mem_ok((addr),(sz))){ /* still try: may be host heap ptr; segv handler recovers */ } }while(0)
 static uint64_t rd_mem(uint64_t addr,int size){ /* size 1,2,4,8 */
@@ -96,9 +100,11 @@ static const char *variadic_fixed(const char*n,int*fixed){
     for(unsigned i=0;i<sizeof(T)/sizeof(T[0]);i++) if(!strcmp(n,T[i].n)){ *fixed=T[i].f; return T[i].n; }
     return NULL;
 }
+static pthread_mutex_t g_imports_lock = PTHREAD_MUTEX_INITIALIZER;
 static void* resolve_symbol(const char *sym){
+    pthread_mutex_lock(&g_imports_lock);
     const char *name=sym; if(name[0]=='_') name++; /* Mach-O leading underscore */
-    for(int i=0;i<g_nimports;i++) if(!strcmp(g_imports[i].name,name)) return g_imports[i].fn;
+    for(int i=0;i<g_nimports;i++) if(!strcmp(g_imports[i].name,name)){ void *f=g_imports[i].fn; pthread_mutex_unlock(&g_imports_lock); return f; }
     void *fn=NULL;
     if(!g_libsystem) g_libsystem=dlopen("/usr/lib/libSystem.B.dylib",RTLD_NOW|RTLD_GLOBAL);
     if(g_libsystem) fn=dlsym(g_libsystem,name);
@@ -109,16 +115,20 @@ static void* resolve_symbol(const char *sym){
         fn=(void*)host_stub;
     } else if(g_trace_imports) fprintf(stderr,"tl-run: import %s -> host %p\n",sym,fn);
     if(g_nimports<MAX_IMPORTS){ g_imports[g_nimports].name=strdup(name); g_imports[g_nimports].fn=fn; g_imports[g_nimports].warned=0; g_nimports++; }
+    pthread_mutex_unlock(&g_imports_lock);
     return fn;
 }
 static const char* import_name_for_pc(uint64_t pc){
-    for(int i=0;i<g_nimports;i++) if((uint64_t)(uintptr_t)g_imports[i].fn==pc) return g_imports[i].name;
-    return NULL;
+    pthread_mutex_lock(&g_imports_lock);
+    const char *res=NULL;
+    for(int i=0;i<g_nimports;i++) if((uint64_t)(uintptr_t)g_imports[i].fn==pc){ res=g_imports[i].name; break; }
+    pthread_mutex_unlock(&g_imports_lock);
+    return res;
 }
 
 /* ---------------- CPU ---------------- */
 typedef struct{ uint64_t x[31]; uint64_t sp,pc; bool N,Z,C,V; uint64_t v[32][2]; } Cpu;
-static Cpu cpu;
+static _Thread_local Cpu cpu;
 static uint64_t get_reg(int r,int sf,int use_sp){ if(r==31) return use_sp?cpu.sp:0; uint64_t v=cpu.x[r]; return sf?v:(uint32_t)v; }
 static void set_reg(int r,int sf,int use_sp,uint64_t v){ if(r==31){ if(use_sp) cpu.sp=v; return; } cpu.x[r]= sf?v:(uint32_t)v; }
 static uint64_t mask_sz(int sf){ return sf?~0ULL:0xFFFFFFFFULL; }
@@ -159,6 +169,7 @@ static unsigned __int128 set_elem(unsigned __int128 v,int idx,int esz,uint64_t v
 
 /* forward */
 static int run_interp(void);
+static void* guest_thread_entry(void*arg);
 
 /* ---------------- Mach-O loading ---------------- */
 typedef struct{ const struct segment_command_64 *cmd; uint64_t fileoff_adjust; } SegInfo;
@@ -509,7 +520,65 @@ static bool try_printf_fp(const char*name,void*fn,int fixed){
     cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]);
     return true;
 }
+typedef struct ThreadCtx {
+    pthread_t host;
+    uint64_t guest_start, arg, retval;
+    int detached;
+    struct ThreadCtx *next;
+} ThreadCtx;
+static ThreadCtx *g_threads=NULL;
+static pthread_mutex_t g_threads_lock = PTHREAD_MUTEX_INITIALIZER;
+static void thread_map_remove_locked(ThreadCtx *ctx){
+    ThreadCtx **pp=&g_threads;
+    while(*pp){ if(*pp==ctx){ *pp=ctx->next; return; } pp=&(*pp)->next; }
+}
 static void host_call_dispatch(const char*name,void*fn){
+    if(!strcmp(name,"pthread_create")){
+        uint64_t out_thread=cpu.x[0], attr=cpu.x[1];
+        if(attr && g_trace_imports) fprintf(stderr,"tl-run: pthread_create attr %#llx ignored (host defaults used)\n",(unsigned long long)attr);
+        ThreadCtx *ctx=calloc(1,sizeof(*ctx));
+        ctx->guest_start=cpu.x[2]; ctx->arg=cpu.x[3];
+        pthread_mutex_lock(&g_threads_lock); ctx->next=g_threads; g_threads=ctx; pthread_mutex_unlock(&g_threads_lock);
+        pthread_t ht=NULL;
+        int rc=pthread_create(&ht,NULL,guest_thread_entry,ctx);
+        pthread_mutex_lock(&g_threads_lock); ctx->host=ht; pthread_mutex_unlock(&g_threads_lock);
+        if(rc==0 && out_thread) wr_mem(out_thread,(uint64_t)(uintptr_t)ht,8);
+        cpu.x[0]=(uint64_t)rc; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"pthread_join")){
+        pthread_t ht=(pthread_t)(uintptr_t)cpu.x[0];
+        void *retv=NULL;
+        int rc=pthread_join(ht,&retv);
+        if(rc==0){
+            if(cpu.x[1]) wr_mem(cpu.x[1],(uint64_t)(uintptr_t)retv,8);
+            pthread_mutex_lock(&g_threads_lock);
+            ThreadCtx *found=NULL;
+            for(ThreadCtx *c=g_threads;c;c=c->next) if(c->host==ht){ found=c; break; }
+            if(found) thread_map_remove_locked(found);
+            pthread_mutex_unlock(&g_threads_lock);
+            free(found);
+        }
+        cpu.x[0]=(uint64_t)rc; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"pthread_detach")){
+        pthread_t ht=(pthread_t)(uintptr_t)cpu.x[0];
+        int rc=pthread_detach(ht);
+        if(rc==0){
+            pthread_mutex_lock(&g_threads_lock);
+            for(ThreadCtx *c=g_threads;c;c=c->next) if(c->host==ht){ c->detached=1; break; }
+            pthread_mutex_unlock(&g_threads_lock);
+        }
+        cpu.x[0]=(uint64_t)rc; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"pthread_self")){ cpu.x[0]=(uint64_t)(uintptr_t)pthread_self(); cpu.pc=strip_pac(cpu.x[30]); return; }
+    if(!strcmp(name,"pthread_equal")){ cpu.x[0]=(cpu.x[0]==cpu.x[1])?1:0; cpu.pc=strip_pac(cpu.x[30]); return; }
+    if(!strcmp(name,"pthread_exit")){ pthread_exit((void*)(uintptr_t)cpu.x[0]); }
+    if(!strcmp(name,"dlsym")){
+        char buf[256]; uint64_t sp=cpu.x[1];
+        for(int i=0;i<255;i++){ char c=(char)rd_mem(sp+i,1); buf[i]=c; if(!c) break; buf[255]=0; }
+        void *r=resolve_symbol(buf);
+        cpu.x[0]=(uint64_t)(uintptr_t)r; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     int mnfp=math_fp_nargs(name);
     if(mnfp){
         uint64_t fp[8]={0}; for(int i=0;i<mnfp;i++) fp[i]=cpu.v[i][0];
@@ -718,6 +787,19 @@ static int run_interp(void){
             if(S){ /* simplified flags */ set_nz(r,sf); }
             set_reg(rd,sf,0,r); cpu.pc=next; continue;
         }
+        /* CCMP/CCMN conditional compare */
+        if(((insn>>21)&0xFF)==0xD2 && ((insn>>29)&1)==1){
+            int sf=(insn>>31)&1, sub=(insn>>30)&1;
+            int rm=(insn>>16)&31, cond=(insn>>12)&15, rn=(insn>>5)&31;
+            int isimm=((insn>>10)&3)==2;
+            if(cond_true(cond)){
+                uint64_t b= isimm? (uint64_t)rm : get_reg(rm,sf,0);
+                (void)do_add(get_reg(rn,sf,0),b,sf,1,sub);
+            } else {
+                int nz=insn&15; cpu.N=(nz>>3)&1; cpu.Z=(nz>>2)&1; cpu.C=(nz>>1)&1; cpu.V=nz&1;
+            }
+            cpu.pc=next; continue;
+        }
         /* Conditional select */
         if((insn&0x1FE00000)==0x1A800000){
             int sf=(insn>>31)&1, op2=(insn>>10)&3;
@@ -761,6 +843,16 @@ static int run_interp(void){
             else if(grp==2){ r=(uint64_t)(((signed __int128)(int64_t)a*(int64_t)b)>>64); set_reg(rd,1,0,r); }
             else goto undef;
             cpu.pc=next; continue;
+        }
+        /* EXTR (extract / ROR-immediate alias) */
+        if(((insn>>23)&0x3F)==0x27 && ((insn>>29)&3)==0){
+            int sf=(insn>>31)&1;
+            if(((insn>>22)&1)!=sf) goto undef;
+            int rm=(insn>>16)&31, imms=(insn>>10)&63, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), r;
+            if(sf){ r= imms? ((a<<(64-imms))|(b>>imms)) : b; }
+            else { imms&=31; uint32_t aa=(uint32_t)a, bb=(uint32_t)b; r= imms? (uint32_t)((aa<<(32-imms))|(bb>>imms)) : bb; }
+            set_reg(rd,sf,0,r); cpu.pc=next; continue;
         }
         /* Bitfield aliases for common shifts/extensions (UBFM/SBFM) */
         if(((insn>>22)&0x1FF)==0x1B0 || ((insn>>22)&0x1FF)==0x0B0 || ((insn>>24)&0x3F)==0x13 || ((insn>>24)&0x3F)==0x33){
@@ -1407,6 +1499,30 @@ undef:
         return 126;
     }
     return (int)(cpu.x[0]&0xFF);
+}
+
+static void* guest_thread_entry(void *a){
+    ThreadCtx *ctx=(ThreadCtx*)a;
+    size_t stacksz=8*1024*1024;
+    unsigned char *stk=mmap(NULL,stacksz+0x1000,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if(stk==MAP_FAILED) return NULL;
+    mprotect(stk,0x1000,PROT_NONE);
+    add_region((uint64_t)(uintptr_t)stk,(uint64_t)(uintptr_t)stk+stacksz+0x1000);
+    memset(&cpu,0,sizeof(cpu));
+    cpu.sp=((uint64_t)(uintptr_t)(stk+0x1000+stacksz)) & ~15ULL;
+    cpu.pc=ctx->guest_start;
+    cpu.x[0]=ctx->arg;
+    cpu.x[30]=0;
+    (void)run_interp();
+    ctx->retval=cpu.x[0];
+    pthread_mutex_lock(&g_threads_lock);
+    int should_free=ctx->detached;
+    if(should_free) thread_map_remove_locked(ctx);
+    pthread_mutex_unlock(&g_threads_lock);
+    munmap(stk,stacksz+0x1000);
+    void *rv=(void*)(uintptr_t)ctx->retval;
+    if(should_free) free(ctx);
+    return rv;
 }
 
 /* ---------------- setup & main ---------------- */

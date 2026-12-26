@@ -43,9 +43,9 @@ $ echo $?
 
 ## What works / what doesn't (v1)
 
-Works: arm64 CLI binaries using libc/POSIX — stdio (`printf` family incl. integer `%d/%s/%x` variadics), `malloc` family, string/memory functions, files via host calls, `write`-based and raw `svc #0x80` nostdlib guests (`LC_UNIXTHREAD` `_start` with the dyld stack layout). Fat binaries: the arm64 slice is selected.
+Works: arm64 CLI binaries using libc/POSIX — stdio (`printf` family incl. integer `%d/%s/%x` variadics), `malloc` family, string/memory functions, files via host calls, `write`-based and raw `svc #0x80` nostdlib guests (`LC_UNIXTHREAD` `_start` with the dyld stack layout), and guest threads (`pthread_create/join/detach/self/equal/exit` run on real host threads with per-thread guest stacks; mutexes/condvars operate on guest memory via the host functions). Fat binaries: the arm64 slice is selected.
 
-Not yet: GUI `.app` bundles (AppKit/UIKit/Metal/WindowServer), Objective-C/Swift runtime code, half-precision arithmetic, narrowing shifts, guest threads/GCD, struct-by-value arguments in host calls, FP arguments in host calls other than the known libm functions and `printf`-family float conversions, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
+Not yet: GUI `.app` bundles (AppKit/UIKit/Metal/WindowServer), Objective-C/Swift runtime code, half-precision arithmetic, narrowing shifts, GCD/libdispatch blocks, `pthread_attr` contents (attributes are ignored; host defaults used), TLS destructor callbacks, struct-by-value arguments in host calls, FP arguments in host calls other than the known libm functions and `printf`-family float conversions, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
 
 Unsupported instructions and bad addresses fail loudly on stderr with guest PC and exit 126/139 instead of silently misbehaving.
 
