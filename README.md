@@ -70,6 +70,21 @@ $ echo $?
 7
 ```
 
+## Tested applications
+
+Verified on Intel macOS 15.8.5 (host tool built `-arch x86_64`):
+
+| Application | How obtained | Result |
+|---|---|---|
+| GNU `hello` 2.12.3 | Homebrew `arm64_sequoia` bottle | ✅ prints `Hello, world!` |
+| `tree` 2.3.2 | Homebrew `arm64_sequoia` bottle | ✅ correct directory listings |
+| `jq` 1.8.2 | Homebrew `arm64_sequoia` bottle | ⚠️ `--version` works (`jq-1.8.2`); full query execution crashes in the parser |
+| `MiniApp` (bundled demo, `apps/MiniApp/`) | built from source (`make app`) | ✅ opens an AppKit window with a label |
+| Neo98 0.2.36 setup wizard | release DMG (arm64) | ✅ wizard window renders and stays in its event loop (`NEO98_CPU=unicorn ./tl-run …/Neo98.app`); actual Windows 98 installation not tested — needs a Win98 SE ISO + product key, and the bundled arm64 setup toolkit cannot run as child processes |
+| Guest test suite (`make check`) | cross-compiled from `tests-src/` | ✅ hello, fib, args, malloc, float, NEON, threads, TLS (`thread_local` + destructors) |
+
+Not yet working: Node.js arm64 bottle (loads and binds, crashes during startup initializers), arm64e system apps such as TextEdit (authenticated chained fixups beyond BRAA handling).
+
 ## What works / what doesn't (v1)
 
 Works: `.app` bundles (executable resolved from `Contents/Info.plist`, XML or binary plist) — including AppKit apps that use only host classes: frameworks in `LC_LOAD_DYLIB` are dlopened (x86_64 slices), classrefs bind to real host classes, and `objc_msgSend` is marshaled by signature (canonical selectors, GP/FP/struct args, FP returns). Verified end-to-end: `make app && ./tl-run build/MiniApp.app` opens a window with a label (see `apps/MiniApp/`).
