@@ -31,6 +31,7 @@ test: all guest-tests
 	./tl-run testdata/args.arm64 one "two three"
 	./tl-run testdata/args.nostdlib.arm64 one "two three"
 	./tl-run testdata/malloc_test.arm64
+	./tl-run testdata/float_test.arm64
 	@echo OK
 
 clean:

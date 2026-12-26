@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <dlfcn.h>
 #include <unistd.h>
 #include <signal.h>
@@ -34,6 +35,9 @@
 
 extern long tl_host_call(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
                          uint64_t *stack_args, long n_stack);
+extern long tl_host_call_fp(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
+                            uint64_t *fp_bits, long nfp, uint64_t *stack_args, long n_stack,
+                            uint64_t *fp_out);
 extern char **environ;
 
 /* ---------------- utilities ---------------- */
@@ -439,7 +443,85 @@ static int svc_emulate(void){
         default: fprintf(stderr,"tl-run: unimplemented svc syscall %llu at pc=%#llx\n",(unsigned long long)nr,(unsigned long long)cpu.pc); return -1;
     }
 }
+static int math_fp_nargs(const char*n){
+    static const char *one[]={"fabs","sqrt","cbrt","exp","exp2","log","log2","log10","sin","cos","tan","asin","acos","atan","sinh","cosh","tanh","floor","ceil","round","trunc","rint","nearbyint","erf","tgamma","expm1","log1p","fabsf","sqrtf","expf","logf","sinf","cosf","tanf","asinf","acosf","atanf","sinhf","coshf","tanhf","floorf","ceilf","roundf","truncf","rintf","erff",NULL};
+    static const char *two[]={"pow","fmod","hypot","atan2","copysign","remainder","fmax","fmin","fdim","nextafter","powf","fmodf","hypotf","atan2f","copysignf","fmaxf","fminf",NULL};
+    if(!strcmp(n,"fma")||!strcmp(n,"fmaf")) return 3;
+    for(int i=0;one[i];i++) if(!strcmp(n,one[i])) return 1;
+    for(int i=0;two[i];i++) if(!strcmp(n,two[i])) return 2;
+    if(!strcmp(n,"ldexp")||!strcmp(n,"scalbn")) return 1; /* + 1 GP int arg */
+    return 0;
+}
+static bool try_printf_fp(const char*name,void*fn,int fixed){
+    const char *fam[]={"printf","fprintf","sprintf","snprintf","dprintf",NULL};
+    int ok=0; for(int i=0;fam[i];i++) if(!strcmp(name,fam[i])) ok=1;
+    if(!ok||fixed<1||fixed>3) return false;
+    uint64_t fmtptr=cpu.x[fixed-1]; if(!fmtptr) return false;
+    char fmt[2048]; int fi=0;
+    for(int i=0;i<2000;i++){ char c=(char)rd_mem(fmtptr+i,1); fmt[fi++]=c; if(!c) break; }
+    fmt[fi]=0;
+    /* scan: require a float conversion, reject positional / %Lf */
+    int hasf=0;
+    for(int i=0;fmt[i];i++){
+        if(fmt[i]!='%') continue;
+        if(fmt[i+1]=='%'){i++;continue;}
+        int j=i+1, bad=0, isL=0;
+        while(fmt[j]&&strchr("-+ #0'",fmt[j])) j++;
+        if(fmt[j]=='*'){j++;} else while(isdigit((unsigned char)fmt[j]))j++;
+        if(fmt[j]=='$') bad=1;
+        if(fmt[j]=='.'){ j++; if(fmt[j]=='*')j++; else while(isdigit((unsigned char)fmt[j]))j++; if(fmt[j]=='$')bad=1; }
+        while(fmt[j]&&strchr("hljzt",fmt[j])) j++;
+        if(fmt[j]=='L'){isL=1;j++;}
+        char c=fmt[j];
+        if(bad) return false;
+        if(c&&strchr("fFeEgGaA",c)){ if(isL) return false; hasf=1; }
+        if(!c) break;
+        i=j;
+    }
+    if(!hasf) return false;
+    uint64_t gp[6]={0}; for(int i=0;i<fixed&&i<6;i++) gp[i]=cpu.x[i];
+    int ngp=fixed, nfp=0, ns=0, slot=0;
+    uint64_t fp[8]={0}, sbuf[16]={0};
+    uint64_t *gs=(uint64_t*)(uintptr_t)cpu.sp;
+    #define GP_OR_STACK(v) do{ uint64_t _v=(v); if(ngp<6) gp[ngp++]=_v; else if(ns<16) sbuf[ns++]=_v; }while(0)
+    for(int i=0;fmt[i];i++){
+        if(fmt[i]!='%') continue;
+        if(fmt[i+1]=='%'){i++;continue;}
+        int j=i+1;
+        while(fmt[j]&&strchr("-+ #0'",fmt[j])) j++;
+        if(fmt[j]=='*'){ GP_OR_STACK(gs[slot++]); j++; } else while(isdigit((unsigned char)fmt[j]))j++;
+        if(fmt[j]=='.'){ j++; if(fmt[j]=='*'){GP_OR_STACK(gs[slot++]);j++;} else while(isdigit((unsigned char)fmt[j]))j++; }
+        while(fmt[j]&&strchr("hljzt",fmt[j])) j++;
+        if(fmt[j]=='L') j++;
+        char c=fmt[j];
+        if(!c) break;
+        if(strchr("fFeEgGaA",c)){
+            uint64_t v=gs[slot++];
+            if(nfp<8) fp[nfp++]=v; else if(ns<16) sbuf[ns++]=v;
+        } else if(strchr("diouxXcspn",c)){
+            GP_OR_STACK(gs[slot++]);
+        }
+        i=j;
+    }
+    #undef GP_OR_STACK
+    if(g_trace_imports) fprintf(stderr,"tl-run: FP variadic host call %s nfp=%d ns=%d\n",name,nfp,ns);
+    long r=tl_host_call_fp(fn,gp[0],gp[1],gp[2],gp[3],gp[4],gp[5],fp,nfp,sbuf,ns,NULL);
+    cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]);
+    return true;
+}
 static void host_call_dispatch(const char*name,void*fn){
+    int mnfp=math_fp_nargs(name);
+    if(mnfp){
+        uint64_t fp[8]={0}; for(int i=0;i<mnfp;i++) fp[i]=cpu.v[i][0];
+        uint64_t *sargs=NULL; long ns=0;
+        if(in_regions(cpu.sp,64)){ sargs=(uint64_t*)(uintptr_t)cpu.sp; ns=8; }
+        uint64_t out=0;
+        if(g_trace_imports) fprintf(stderr,"tl-run: FP host call %s nfp=%d\n",name,mnfp);
+        long r=tl_host_call_fp(fn,cpu.x[0],cpu.x[1],cpu.x[2],cpu.x[3],cpu.x[4],cpu.x[5],fp,mnfp,sargs,ns,&out);
+        cpu.x[0]=(uint64_t)r; cpu.v[0][0]=out; cpu.v[0][1]=0;
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    { int fx=-1; if(variadic_fixed(name,&fx) && try_printf_fp(name,fn,fx)) return; }
     uint64_t a[6]; for(int i=0;i<6;i++) a[i]=cpu.x[i];
     uint64_t sbuf[16]={0}; uint64_t *sargs=NULL; long ns=0;
     int fixed=-1;
@@ -460,6 +542,20 @@ static void host_call_dispatch(const char*name,void*fn){
     long r=tl_host_call(fn,a[0],a[1],a[2],a[3],a[4],a[5],sargs,ns);
     cpu.x[0]=(uint64_t)r;
     cpu.pc=strip_pac(ret_pc);
+}
+static float gv_s(int r){ uint32_t b=(uint32_t)cpu.v[r][0]; float f; memcpy(&f,&b,4); return f; }
+static double gv_d(int r){ double d; memcpy(&d,&cpu.v[r][0],8); return d; }
+static void sv_s(int r,float f){ uint32_t b; memcpy(&b,&f,4); cpu.v[r][0]=b; cpu.v[r][1]=0; }
+static void sv_d(int r,double d){ memcpy(&cpu.v[r][0],&d,8); cpu.v[r][1]=0; }
+static uint64_t fp_to_int(double v,int sf,int unsig,int rmode){
+    if(isnan(v)) return 0;
+    double rv = rmode==0?nearbyint(v):rmode==1?ceil(v):rmode==2?floor(v):trunc(v);
+    if(unsig){
+        if(sf){ if(rv>=18446744073709551616.0) return ~0ULL; if(rv<=0) return 0; return (uint64_t)rv; }
+        if(rv>=4294967296.0) return 0xFFFFFFFFULL; if(rv<=0) return 0; return (uint32_t)rv;
+    }
+    if(sf){ if(rv>=9223372036854775808.0) return (uint64_t)INT64_MAX; if(rv<=-9223372036854775809.0) return (uint64_t)INT64_MIN; return (uint64_t)(int64_t)rv; }
+    if(rv>=2147483648.0) return 0x7FFFFFFF; if(rv<=-2147483649.0) return 0x80000000u; return (uint32_t)(int32_t)rv;
 }
 static int run_interp(void){
     uint64_t steps=0;
@@ -813,7 +909,8 @@ static int run_interp(void){
             int Q=(insn>>30)&1, op=(insn>>29)&1, cmode=(insn>>12)&15, rd=insn&31;
             uint32_t imm8=(((insn>>16)&7)<<5)|((insn>>5)&31);
             if(cmode==14 && !op){ unsigned __int128 r=0; int total=Q?16:8; for(int i=0;i<total;i++) r|= (unsigned __int128)(imm8&0xFF)<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
-            if(cmode==14 && op){ unsigned __int128 r=0; int total=Q?16:8; for(int i=0;i<total;i++) r|= (unsigned __int128)(uint8_t)~imm8<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
+            if(cmode==14 && op){ /* MOVI .1d/.2d: imm8 zero-extended per 64-bit lane */
+                unsigned __int128 r=0; r|= (unsigned __int128)(uint8_t)imm8; if(Q) r|= (unsigned __int128)(uint8_t)imm8<<64; set_v128(rd,r); cpu.pc=next; continue; }
             if(cmode==15 && op){ goto undef; }
             goto undef;
         }
@@ -901,8 +998,15 @@ static int run_interp(void){
             if(!is_unsigned){ if(mode==1||mode==3) set_reg(rn,1,1,base+off); }
             cpu.pc=next; continue;
         }
+        /* ASIMD scalar three-same FP: FABD (opcode bits15-12 == 13) */
+        if(((insn>>24)&0x1F)==0x1E && ((insn>>21)&1) && ((insn>>10)&3)==1){
+            int size=(insn>>22)&3, rm=(insn>>16)&31, opc=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
+            if(opc==13 && size==2){ sv_s(rd,fabsf(gv_s(rn)-gv_s(rm))); cpu.pc=next; continue; }
+            if(opc==13 && size==3){ sv_d(rd,fabs(gv_d(rn)-gv_d(rm))); cpu.pc=next; continue; }
+            goto undef;
+        }
         /* Load/store unsigned immediate / unscaled / pre-post / register offset */
-        if((insn&0x38000000)==0x38000000){
+        if(((insn>>24)&0x3F)==0x39 || ((insn>>24)&0x3F)==0x38){
             int size=(insn>>30)&3, opc=(insn>>22)&3;
             int is_unsigned=((insn>>24)&3)==1;
             int is_reg=((insn>>21)&1)==1 && ((insn>>24)&3)==0;
@@ -958,7 +1062,127 @@ static int run_interp(void){
             }
             set_reg(rd,sf,0,r); cpu.pc=next; continue;
         }
-        /* FP instructions: loud trap in v1 */
+        /* ---- scalar FP (single/double) ---- */
+        if(((insn>>24)&0xFF)==0x1F){
+            /* FMADD family (DP3) */
+            int type=(insn>>22)&3, o1=(insn>>21)&1, o2=(insn>>15)&1;
+            int rm=(insn>>16)&31, ra=(insn>>10)&31, rn=(insn>>5)&31, rd=insn&31;
+            if(type>1) goto undef;
+            if(type==0){
+                float a=gv_s(rn),b=gv_s(rm),c=gv_s(ra),r;
+                if(!o1&&!o2) r=fmaf(a,b,c); else if(!o1&&o2) r=fmaf(a,b,-c);
+                else if(o1&&!o2) r=-fmaf(a,b,-c); else r=-fmaf(a,b,c);
+                sv_s(rd,r);
+            } else {
+                double a=gv_d(rn),b=gv_d(rm),c=gv_d(ra),r;
+                if(!o1&&!o2) r=fma(a,b,c); else if(!o1&&o2) r=fma(a,b,-c);
+                else if(o1&&!o2) r=-fma(a,b,-c); else r=-fma(a,b,c);
+                sv_d(rd,r);
+            }
+            cpu.pc=next; continue;
+        }
+        if(((insn>>24)&0x7F)==0x1E){
+            int type=(insn>>22)&3, sf=(insn>>31)&1;
+            int rn=(insn>>5)&31, rd=insn&31;
+            /* conversions FP <-> int: bits15-10 == 0 */
+            if(((insn>>10)&63)==0){
+                int code=(insn>>16)&63;
+                if(code==34||code==35){
+                    if(type>1) goto undef;
+                    int unsig=(code==35);
+                    uint64_t iv=get_reg(rn,sf,0); double v;
+                    if(unsig) v= sf? (double)iv : (double)(uint32_t)iv;
+                    else v= sf? (double)(int64_t)iv : (double)(int32_t)iv;
+                    if(type==0) sv_s(rd,(float)v); else sv_d(rd,v);
+                    cpu.pc=next; continue;
+                }
+                if(code>=32 && (code&7)<=1){
+                    if(type>1) goto undef;
+                    double v= type==0? (double)gv_s(rn) : gv_d(rn);
+                    int rmode=((code-32)>>3)&3, unsig=code&1;
+                    set_reg(rd,sf,0,fp_to_int(v,sf,unsig,rmode));
+                    cpu.pc=next; continue;
+                }
+                goto undef;
+            }
+            /* FCSEL */
+            if(((insn>>10)&3)==3){
+                int rm=(insn>>16)&31, cond=(insn>>12)&15;
+                if(type>1) goto undef;
+                if(type==0){ if(cond_true(cond)) sv_s(rd,gv_s(rn)); else sv_s(rd,gv_s(rm)); }
+                else { if(cond_true(cond)) sv_d(rd,gv_d(rn)); else sv_d(rd,gv_d(rm)); }
+                cpu.pc=next; continue;
+            }
+            /* FCMP / FCMPE */
+            if(((insn>>10)&63)==8){
+                int rm=(insn>>16)&31; int iszero=(insn>>3)&1;
+                if(type>1) goto undef;
+                double a= type==0? (double)gv_s(rn):gv_d(rn);
+                double b= iszero? 0.0 : (type==0? (double)gv_s(rm):gv_d(rm));
+                if(isnan(a)||isnan(b)){ cpu.N=0;cpu.Z=0;cpu.C=0;cpu.V=1; }
+                else if(a==b){ cpu.N=0;cpu.Z=1;cpu.C=1;cpu.V=0; }
+                else if(a>b){ cpu.N=0;cpu.Z=0;cpu.C=1;cpu.V=0; }
+                else { cpu.N=1;cpu.Z=0;cpu.C=0;cpu.V=0; }
+                cpu.pc=next; continue;
+            }
+            /* FMOV immediate */
+            if(((insn>>21)&1) && ((insn>>10)&7)==4 && ((insn>>5)&31)==0){
+                static const int Etab[8]={1,2,3,4,-3,-2,-1,0};
+                uint32_t imm8=(insn>>13)&0xFF;
+                double v=ldexp(1.0+(imm8&15)/16.0, Etab[(imm8>>4)&7]);
+                if((imm8>>7)&1) v=-v;
+                if(type==0) sv_s(rd,(float)v); else if(type==1) sv_d(rd,v); else goto undef;
+                cpu.pc=next; continue;
+            }
+            /* FP DP2 (two source): bits11-10 == 10 */
+            if(((insn>>10)&3)==2 && ((insn>>21)&1)){
+                int rm=(insn>>16)&31, opc=(insn>>12)&15;
+                if(type>1||opc>8) goto undef;
+                double a= type==0?(double)gv_s(rn):gv_d(rn);
+                double b= type==0?(double)gv_s(rm):gv_d(rm);
+                double r=0;
+                switch(opc){
+                    case 0: r=a*b; break; case 1: r=a/b; break; case 2: r=a+b; break; case 3: r=a-b; break;
+                    case 4: r=(isnan(a)||isnan(b))?NAN:fmax(a,b); break;
+                    case 5: r=(isnan(a)||isnan(b))?NAN:fmin(a,b); break;
+                    case 6: r=isnan(a)?b:isnan(b)?a:fmax(a,b); break;
+                    case 7: r=isnan(a)?b:isnan(b)?a:fmin(a,b); break;
+                    case 8: r=-(a*b); break;
+                }
+                if(type==0) sv_s(rd,(float)r); else sv_d(rd,r);
+                cpu.pc=next; continue;
+            }
+            /* FP DP1 (one source): bits15-10 in {16,48} */
+            if(((insn>>10)&63)==16 || ((insn>>10)&63)==48){
+                int b2016=(insn>>16)&31, b1510=(insn>>10)&63;
+                int key=(b2016<<6)|b1510;
+                if(type>1) goto undef;
+                double a= type==0?(double)gv_s(rn):gv_d(rn); double r=0; int isfrint=0;
+                if(b2016==4||b2016==5||b2016==6||b2016==7){
+                    /* FRINT family: rmode5 4..7, bit for P/Z/I in b1510 */
+                    isfrint=1;
+                    if(b2016==4&&b1510==16) r=nearbyint(a);
+                    else if(b2016==4&&b1510==48) r=ceil(a);
+                    else if(b2016==5&&b1510==16) r=floor(a);
+                    else if(b2016==5&&b1510==48) r=trunc(a);
+                    else if(b2016==6&&b1510==16) r=round(a);
+                    else if(b2016==7) r=nearbyint(a);
+                    else goto undef;
+                    (void)key;
+                } else if(key==16){ r=a; }
+                else if(key==48){ r=fabs(a); }
+                else if(key==80){ r=-a; }
+                else if(key==112){ r=sqrt(a); }
+                else if(key==144){ /* FCVT to single (source double) */ if(type!=1) goto undef; sv_s(rd,(float)a); cpu.pc=next; continue; }
+                else if(key==176){ /* FCVT to double (source single) */ if(type!=0) goto undef; sv_d(rd,a); cpu.pc=next; continue; }
+                else goto undef;
+                (void)isfrint;
+                if(type==0) sv_s(rd,(float)r); else sv_d(rd,r);
+                cpu.pc=next; continue;
+            }
+            goto undef;
+        }
+        /* FP instructions not covered above: loud trap */
         if(((insn>>25)&0x7)==0x7 && ((insn>>28)&1)==0 && ((insn>>24)&1)==0){
             /* very rough FP class catcher: 000 111 0x ... */
             if(((insn>>24)&0x1F)==0x07 || ((insn>>27)&0x1F)==0x0E){ fprintf(stderr,"tl-run: unsupported FP/SIMD instruction %08x at pc=%#llx (v1 is integer-only)\n",insn,(unsigned long long)pc); return 126; }

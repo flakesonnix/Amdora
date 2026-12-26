@@ -7,8 +7,8 @@ Run **Apple Silicon (arm64) Mach-O CLI binaries on an Intel x86_64 Mac** — the
 1. Parses thin/fat arm64 Mach-O (segments, sections, `LC_MAIN` / `LC_THREAD` entry).
 2. Maps guest segments into a slid reservation (never clobbers the host image at `0x100000000`).
 3. Applies **chained fixups** (`LC_DYLD_CHAINED_FIXUPS`, formats 1/2/6/9/12) and classic dyld bind/rebase streams, resolving imports against the host's x86_64 `libSystem` via `dlopen`/`dlsym`.
-4. Interprets AArch64 (integer core, branches, load/store incl. pairs, DP-1/2/3, bitfield aliases, and a NEON subset: vector load/store, three-same logic/add/sub/compare, EXT/ZIP/UZP/TRN, DUP/INS/UMOV/SMOV, MOVI, across-lanes reductions, FMOV GPR↔SIMD).
-5. When guest code branches into an imported symbol (via the usual `__stubs` → GOT pattern), marshals Darwin AAPCS64 arguments to x86_64 SysV (including Darwin variadics, which pass all varargs on the stack), calls the host function natively, and resumes at LR.
+4. Interprets AArch64 (integer core, branches, load/store incl. pairs, DP-1/2/3, bitfield aliases, scalar FP single/double — `fadd/fsub/fmul/fdiv/fmax/fmin/fnmul`, `fabs/fneg/fsqrt`, `fcvt` precision, `scvtf/ucvtf/fcvtz*` conversions, `fcmp/fcsel`, `fmadd` family, `fmov` immediate — and a NEON subset: vector load/store, three-same logic/add/sub/compare, EXT/ZIP/UZP/TRN, DUP/INS/UMOV/SMOV, MOVI, across-lanes reductions, FMOV GPR↔SIMD).
+5. When guest code branches into an imported symbol (via the usual `__stubs` → GOT pattern), marshals Darwin AAPCS64 arguments to x86_64 SysV (including Darwin variadics, which pass all varargs on the stack; floating-point arguments follow the separate FP register bank, so `printf("%f")` and libm calls like `sqrt/pow/floor` work), calls the host function natively, and resumes at LR.
 
 ## Build & test
 
@@ -45,7 +45,7 @@ $ echo $?
 
 Works: arm64 CLI binaries using libc/POSIX — stdio (`printf` family incl. integer `%d/%s/%x` variadics), `malloc` family, string/memory functions, files via host calls, `write`-based and raw `svc #0x80` nostdlib guests (`LC_UNIXTHREAD` `_start` with the dyld stack layout). Fat binaries: the arm64 slice is selected.
 
-Not yet: GUI `.app` bundles (AppKit/UIKit/Metal/WindowServer), Objective-C/Swift runtime code, guest FP arithmetic (`fadd` etc. traps loudly; scalar FP is Phase 1 of the roadmap), guest threads/GCD, struct-by-value and FP arguments in host calls, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
+Not yet: GUI `.app` bundles (AppKit/UIKit/Metal/WindowServer), Objective-C/Swift runtime code, half-precision and vector FP arithmetic (`fadd.4s` etc. trap loudly), guest threads/GCD, struct-by-value arguments in host calls, FP arguments in host calls other than the known libm functions and `printf`-family float conversions, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
 
 Unsupported instructions and bad addresses fail loudly on stderr with guest PC and exit 126/139 instead of silently misbehaving.
 
@@ -66,10 +66,9 @@ The `agents/` documents are the design record: Mach-O/dyld formats, decoder tabl
 
 ## Roadmap
 
-1. Scalar FP (`fadd/fmul/fcmp/scvtf/...`) + FP host-call marshaling.
-2. More NEON (modified immediates, three-different, shifts by immediate/register), `pthread_create` guest threads.
-3. Block cache / JIT to x86_64 for speed (interpreter is ~10–50× slowdown), Unicorn as test oracle.
-4. Headless Objective-C stubbing (guest-memory libobjc emulation) — GUI remains a research spike, see `agents/17-frameworks-gui.md`.
+1. More NEON/FP (vector FP arithmetic, modified immediates beyond byte MOVI, three-different, shifts by immediate/register, half precision), `pthread_create` guest threads.
+2. Block cache / JIT to x86_64 for speed (interpreter is ~10–50× slowdown), Unicorn as test oracle.
+3. Headless Objective-C stubbing (guest-memory libobjc emulation) — GUI remains a research spike, see `agents/17-frameworks-gui.md`.
 
 ## Safety note
 
