@@ -1605,6 +1605,29 @@ static void str_sanity(const unsigned char *p, const char *tag, const char *fn){
     }
 }
 static int str_obj_ok(uint64_t a){ return a!=0; } /* this/out pointers from guest code are valid by construction (guest regions or host heap where guest new landed) */
+/* Silent classic-layout sanity probe for distinguishing std::string object
+   pointers from char* arguments (e.g. free operator+ overloads). */
+static int str_looks_classic(uint64_t a){
+    if(!a||a<0x100000000ULL) return 0;
+    unsigned char p[24];
+    for(int i=0;i<3;i++){ uint64_t w; if(!guest_safe_rd64(a+i*8,&w)) return 0; memcpy(p+i*8,&w,8); }
+    if(p[23]&0x80){
+        uint64_t data,size,w2; memcpy(&data,p,8); memcpy(&size,p+8,8); memcpy(&w2,p+16,8);
+        uint64_t cap=w2&0x7FFFFFFFFFFFFFFFULL;
+        if(!data||size>cap||cap>(1ULL<<31)) return 0;
+        if(size>=8){
+            uint64_t tail; if(!guest_safe_rd64(data+size-8,&tail)) return 0;
+            unsigned char tb[8]; memcpy(tb,&tail,8); if(tb[size%8]!=0) return 0;
+        } else {
+            uint64_t w; if(!guest_safe_rd64(data,&w)) return 0;
+            unsigned char tb[8]; memcpy(tb,&w,8); if(tb[size]!=0) return 0;
+        }
+        return 1;
+    }
+    unsigned sz=p[23]&0x7F;
+    if(sz>22||p[sz]!=0) return 0;
+    return 1;
+}
 
 /* ---- GCD block proxies: forward guest blocks via dispatch_*_f with a host trampoline ---- */
 static int guest_block_invoke(uint64_t block,uint64_t *out_invoke){
@@ -2152,6 +2175,25 @@ void host_call_dispatch(const char*name,void*fn){
         if(g_trace_imports) fprintf(stderr,"tl-run: sret host call %s -> x8=%#llx\n",name,(unsigned long long)cpu.x[8]);
         cpu.x[0]=cpu.x[8]; cpu.pc=strip_pac(cpu.x[30]); return;
       }
+    }
+    if(strstr(name,"St3__1pl")&&strstr(name,"12basic_string")){
+        /* free std::operator+ overloads returning basic_string by value (sret):
+           args may be (char*, string&), (string&, char*), (string&, string&) etc.
+           Convert whichever arg pointers actually hold classic-layout strings. */
+        unsigned char tmp[512]; memset(tmp,0,sizeof(tmp));
+        int conv0=str_looks_classic(cpu.x[0]);
+        int conv1=cpu.x[1]!=cpu.x[0]&&str_looks_classic(cpu.x[1]);
+        if(conv0) str_c2a((unsigned char*)(uintptr_t)cpu.x[0]);
+        if(conv1) str_c2a((unsigned char*)(uintptr_t)cpu.x[1]);
+        tl_host_call(fn,(long)(uintptr_t)tmp,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],NULL,0);
+        if(conv0) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]);
+        if(conv1) str_a2c((unsigned char*)(uintptr_t)cpu.x[1]);
+        if(cpu.x[8]!=0){
+            memcpy((void*)(uintptr_t)cpu.x[8],tmp,24);
+            str_a2c((unsigned char*)(uintptr_t)cpu.x[8]);
+        }
+        if(g_trace_imports) fprintf(stderr,"tl-run: sret operator+ %s conv=%d%d -> x8=%#llx\n",name,conv0,conv1,(unsigned long long)cpu.x[8]);
+        cpu.x[0]=cpu.x[8]; cpu.pc=strip_pac(cpu.x[30]); return;
     }
     if(strstr(name,"12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")){
         const char *suf=strstr(name,"EEE")+3; /* after allocator<...> */
