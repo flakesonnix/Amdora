@@ -6,3 +6,24 @@
 testdata/
 .DS_Store
 build/
+# Automake generated files (regenerate: autoreconf -fi && ./configure)
+Makefile
+Makefile.in
+aclocal.m4
+configure
+config.log
+config.status
+config.guess
+config.sub
+compile
+depcomp
+install-sh
+missing
+test-driver
+autom4te.cache/
+*.o
+src/.deps/
+src/.dirstamp
+test-suite.log
+tests/*.log
+tests/*.trs
