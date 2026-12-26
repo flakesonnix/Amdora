@@ -1,8 +1,8 @@
 class Amdora < Formula
   desc "Run Apple Silicon (arm64) Mach-O apps and binaries on Intel Macs"
   homepage "https://github.com/flakesonnix/Amdora"
-  url "https://github.com/flakesonnix/Amdora/archive/5ca395316a918bace229681f0c85c13c8d7c7b75.tar.gz"
-  sha256 "30eea9708e618bd11f798b4bb6c62c26fc875438b9fffa5568332db7aad1e85b"
+  url "https://github.com/flakesonnix/Amdora/archive/0dafaa66282640cc9c1addf5079b830bb341b37c.tar.gz"
+  sha256 "50b7cffd65f4ff599f6651d44fe4cff8ed792a42f4f5028ffe2359567314e2b7"
 
   # The translator itself must run natively on Intel; on Apple Silicon
   # arm64 binaries run directly and Amdora is unnecessary.
