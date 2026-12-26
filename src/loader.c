@@ -436,11 +436,12 @@ static int dep_phase2(LoaderSnap*ds){
                 uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
                 for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_category_register(arr[i]);
             }
-            if(!strcmp(sec->sectname,"__objc_classlist")){
+            if(strncmp(sec->sectname,"__objc_classlist",16)==0){
                 uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
                 for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_class_register(arr[i]);
             }
         }
+        guest_patch_image_ivars();
     }
     if(ok){
         ds->ninits=0;

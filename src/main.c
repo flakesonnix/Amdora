@@ -121,11 +121,12 @@ static int run_mode(const char*path,int guest_argc,char**guest_argv){
             uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
             for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_category_register(arr[i]);
         }
-        if(!strcmp(sec->sectname,"__objc_classlist")){
+        if(strncmp(sec->sectname,"__objc_classlist",16)==0){
             uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
             for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_class_register(arr[i]);
         }
     }
+    guest_patch_image_ivars();
     /* guest stack */
     size_t stacksz=8*1024*1024;
     unsigned char *stk=mmap(NULL,stacksz+0x1000,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
