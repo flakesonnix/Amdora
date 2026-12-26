@@ -189,6 +189,7 @@ static uint64_t g_slice_off=0; /* offset of mach header in file */
 static const struct mach_header_64 *g_hdr=NULL;
 static struct segment_command_64 *g_segs[64]; static int g_nsegs=0;
 static uint64_t g_entry_pref=0, g_image_pref_base=0, g_slide=0, g_image_actual=0;
+static uint64_t g_routines_init_pref=0;
 static uint32_t g_chained_off=0,g_chained_size=0;
 static uint32_t g_bind_off=0,g_bind_size=0,g_weak_off=0,g_weak_size=0,g_lazy_off=0,g_lazy_size=0,g_rebase_off=0,g_rebase_size=0;
 static uint32_t g_symoff=0,g_nsyms=0,g_stroff=0,g_strsize=0;
@@ -249,6 +250,7 @@ static bool load_file(const char*path){
                 struct dylib_command *d=(void*)lc;
                 if(g_nlibs<32) g_libs[g_nlibs++]=strdup((char*)lc+d->dylib.name.offset);
                 break; }
+            case LC_ROUTINES_64: { struct routines_command_64 *rc=(void*)lc; g_routines_init_pref=rc->init_address; break; }
             case LC_THREAD: case LC_UNIXTHREAD: {
                 struct thread_command *t=(void*)lc; uint32_t *fl=(void*)((char*)lc+sizeof(*lc));
                 /* flavor COUNT... pc is at offset for arm64_thread_state64: x[29],sp,pc */
@@ -428,6 +430,7 @@ static bool map_guest(void){
         add_region(actual,actual+sz);
     }
     g_entry_pref=g_entry_pref+g_slide;
+    if(g_routines_init_pref) g_routines_init_pref=g_routines_init_pref+g_slide;
     return true;
 }
 
@@ -807,6 +810,39 @@ static void host_call_dispatch(const char*name,void*fn){
     if(!strcmp(name,"pthread_self")){ cpu.x[0]=(uint64_t)(uintptr_t)pthread_self(); cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"pthread_equal")){ cpu.x[0]=(cpu.x[0]==cpu.x[1])?1:0; cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"pthread_exit")){ pthread_exit((void*)(uintptr_t)cpu.x[0]); }
+    if(!strcmp(name,"readdir")){
+        /* Host readdir may return kernel-layout entries (name@8) to this
+           process while arm64 guests expect dirent64 (name@21). Translate. */
+        void *dirp=(void*)(uintptr_t)cpu.x[0];
+        long r=tl_host_call(fn,cpu.x[0],0,0,0,0,0,NULL,0);
+        if(!r){ cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
+        unsigned char *ke=(unsigned char*)(uintptr_t)r;
+        size_t nlen8=0; while(nlen8<256 && ke[8+nlen8]) nlen8++;
+        uint16_t reclen_k=(uint16_t)ke[4]|((uint16_t)ke[5]<<8);
+        int is_kernel = reclen_k>=8 && reclen_k<=1024 && ke[6]<=15 && ke[7]==nlen8 && nlen8>0;
+        if(!is_kernel){ cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]); return; }
+        static struct { void *dir; unsigned char *buf; } *dmap=NULL;
+        static int dnmap=0, dcap=0;
+        static pthread_mutex_t dlock = PTHREAD_MUTEX_INITIALIZER;
+        unsigned char *buf=NULL;
+        pthread_mutex_lock(&dlock);
+        for(int i=0;i<dnmap;i++) if(dmap[i].dir==dirp){ buf=dmap[i].buf; break; }
+        if(!buf){
+            if(dnmap==dcap){ dcap=dcap?dcap*2:16; dmap=realloc(dmap,dcap*sizeof(*dmap)); }
+            buf=malloc(600); dmap[dnmap].dir=dirp; dmap[dnmap].buf=buf; dnmap++;
+        }
+        pthread_mutex_unlock(&dlock);
+        memset(buf,0,600);
+        uint64_t ino=(uint64_t)(ke[0]|ke[1]<<8|ke[2]<<16|(uint32_t)ke[3]<<24);
+        memcpy(buf,&ino,8);
+        uint16_t reclen64=(uint16_t)((21+nlen8+1+7)&~7);
+        memcpy(buf+16,&reclen64,2);
+        uint16_t namlen64=(uint16_t)nlen8;
+        memcpy(buf+18,&namlen64,2);
+        buf[20]=ke[6];
+        memcpy(buf+21,ke+8,nlen8+1);
+        cpu.x[0]=(uint64_t)(uintptr_t)buf; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     if(!strcmp(name,"dlsym")){
         char buf[256]; uint64_t sp=cpu.x[1];
         for(int i=0;i<255;i++){ char c=(char)rd_mem(sp+i,1); buf[i]=c; if(!c) break; buf[255]=0; }
@@ -1106,25 +1142,27 @@ static int run_interp(void){
         if(((insn>>22)&0x1FF)==0x1B0 || ((insn>>22)&0x1FF)==0x0B0 || ((insn>>24)&0x3F)==0x13 || ((insn>>24)&0x3F)==0x33){
             /* handled below cautiously by exact top patterns */
         }
-        if((insn&0x7F800000)==0x13000000 || (insn&0x7F800000)==0x53000000 || (insn&0x7F800000)==0x93000000 || (insn&0x7F800000)==0xD3000000){
+        if((insn&0x7F800000)==0x13000000 || (insn&0x7F800000)==0x53000000 || (insn&0x7F800000)==0x93000000 || (insn&0x7F800000)==0xD3000000 || (insn&0x7F800000)==0x33000000 || (insn&0x7F800000)==0xB3000000){
+            /* SBFM/BFM/UBFM generic bitfield (incl. SBFIZ/UBFIZ/BFI/BFXIL aliases) */
             int sf=(insn>>31)&1; int opc=(insn>>29)&3;
             int immr=(insn>>16)&0x3F, imms=(insn>>10)&0x3F, rn=(insn>>5)&31, rd=insn&31;
-            int bits=sf?64:32; uint64_t src=get_reg(rn,sf,0);
-            uint64_t r=0;
+            int bits=sf?64:32;
+            uint64_t dmask= bits==64?~0ULL:0xFFFFFFFFULL;
+            uint64_t src=get_reg(rn,sf,0)&dmask;
+            uint64_t dst=get_reg(rd,sf,0)&dmask;
             if(!sf){ immr&=31; imms&=31; }
-            if(opc==2){ /* UBFM */
-                if(immr==0 && imms< bits) r=src&((imms==63)?~0ULL:((1ULL<<(imms+1))-1)); /* UXTb/h/w */
-                else if(imms==bits-1) r=src>>immr; /* LSR */
-                else if(immr==((- (bits-imms-1))& (bits-1)) || imms==bits-1-immr) r=src<<(bits-1-imms); /* LSL approx: shift = bits-1-imms when immr = bits-shift */
-                else if(immr<=imms) r=(src>>immr)&((1ULL<<(imms-immr+1))-1);
-                else goto undef;
-            } else if(opc==0){ /* SBFM */
-                if(immr==0){ int w=imms+1; int64_t sv=sext(src&((w>=64)?~0ULL:((1ULL<<w)-1)),w); r=(uint64_t)sv; } /* SXTb/h/w */
-                else if(imms==bits-1) r=(uint64_t)((int64_t)(sf?src:(int32_t)src)>>immr); /* ASR */
-                else if(immr<=imms){ r=(src>>immr)&((1ULL<<(imms-immr+1))-1); }
-                else goto undef;
+            uint64_t r=0;
+            if(opc==0){ /* SBFM */
+                if(immr<=imms){ int w=imms-immr+1; uint64_t f=(src>>immr)&(w>=64?~0ULL:((1ULL<<w)-1)); r=(uint64_t)sext(f,w)&dmask; }
+                else { int lsb=bits-immr, w=imms+1; uint64_t f=((src&(w>=64?~0ULL:((1ULL<<w)-1)))<<lsb)&dmask; r=f; if(((f>>(lsb+w-1))&1)&&lsb+w<bits) r|= (~0ULL<<(lsb+w))&dmask; }
+            } else if(opc==2){ /* UBFM */
+                if(immr<=imms){ int w=imms-immr+1; r=(src>>immr)&(w>=64?~0ULL:((1ULL<<w)-1)); }
+                else { int lsb=bits-immr, w=imms+1; r=((src&(w>=64?~0ULL:((1ULL<<w)-1)))<<lsb)&dmask; }
+            } else if(opc==1){ /* BFM */
+                if(immr<=imms){ int w=imms-immr+1; uint64_t fm=((w>=64?~0ULL:((1ULL<<w)-1))<<immr)&dmask; r=(((dst&~fm)|(((src>>immr)<<immr)&fm))&dmask); }
+                else { int lsb=bits-immr, w=imms+1; uint64_t fm=(((w>=64?~0ULL:((1ULL<<w)-1)))<<lsb)&dmask; r=(dst&~fm)|((src<<lsb)&fm); }
             } else goto undef;
-            set_reg(rd,sf,0,r&mask_sz(sf)); cpu.pc=next; continue;
+            set_reg(rd,sf,0,r&dmask); cpu.pc=next; continue;
         }
         /* ---- ASIMD subset (vector) ---- */
         if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&1)){
@@ -1537,7 +1575,7 @@ static int run_interp(void){
             uint64_t base=get_reg(rn,1,1); uint64_t addr; int64_t off=0; int mode=(insn>>10)&3;
             if(((insn>>21)&1)) goto undef; /* register-offset SIMD deferred */
             if(is_unsigned){ uint32_t imm12=(insn>>10)&0xFFF; int bytes=(size==0&&(opc>>1)==1)?16:(1<<size); addr=base+(((uint64_t)imm12)<<(bytes==16?4:size)); }
-            else { off=sext((insn>>12)&0x1FF,9); addr=base+off; }
+            else { off=sext((insn>>12)&0x1FF,9); addr= (mode==1)? base : base+off; }
             int bytes=(size==0&&(opc>>1)==1)?16:(1<<size);
             int is_load=(opc&1)!=0;
             if(is_load){
@@ -1576,7 +1614,7 @@ static int run_interp(void){
                 addr=base+(rv<<(S?size:0));
             } else {
                 off=sext((insn>>12)&0x1FF,9);
-                addr=base+off;
+                addr= (mode==1)? base : base+off; /* post-index accesses base */
             }
             int sz=1<<size; bool is_load=(opc!=0); /* 01 load, 10 load-sext64, 11 load-sext32 */
             bool sign64=(opc==2), sign32=(opc==3);
@@ -1897,6 +1935,28 @@ static int run_mode(const char*path,int guest_argc,char**guest_argv){
     cpu.x[3]=cpu.x[2]+(nenv+1)*8;        /* apple */
     cpu.x[29]=0; cpu.x[30]=0;             /* LR sentinel: ret to 0 ends run */
     {
+        /* dyld initializers: LC_ROUTINES, then __init_offsets / __mod_init_func */
+        uint64_t inits[512]; int ninits=0;
+        if(g_routines_init_pref && ninits<512) inits[ninits++]=g_routines_init_pref;
+        for(int si=0;si<g_nsections;si++){
+            struct section_64 *sec=g_sections[si];
+            uint32_t stype=sec->flags&SECTION_TYPE;
+            if(stype==S_INIT_FUNC_OFFSETS){
+                uint32_t *arr=(uint32_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/4 && ninits<512;i++) inits[ninits++]=g_image_actual+arr[i];
+            } else if(stype==S_MOD_INIT_FUNC_POINTERS){
+                uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/8 && ninits<512;i++) if(arr[i]) inits[ninits++]=arr[i];
+            }
+        }
+        if(getenv("TL_DEBUG_INITS")){ fprintf(stderr,"DEBUG slide=%#llx actual=%#llx prefbase=%#llx ninits=%d\n",(unsigned long long)g_slide,(unsigned long long)g_image_actual,(unsigned long long)g_image_pref_base,ninits); for(int ii=0;ii<ninits;ii++) fprintf(stderr,"DEBUG init[%d]=%#llx\n",ii,(unsigned long long)inits[ii]); }
+        for(int ii=0;ii<ninits;ii++){
+            Cpu saved; memcpy(&saved,&cpu,sizeof(cpu));
+            cpu.pc=inits[ii]; cpu.x[30]=0;
+            int irc=run_interp();
+            if(irc<0 || cpu.pc!=0){ fprintf(stderr,"tl-run: initializer %#llx failed (rc=%d)\n",(unsigned long long)inits[ii],irc); return irc>=0?126:irc; }
+            memcpy(&cpu,&saved,sizeof(cpu));
+        }
         int rc=run_interp();
         if(rc>=0 && cpu.pc==0) drain_atexit_filtered(0);
         return rc;
