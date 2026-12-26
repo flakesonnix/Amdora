@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <libgen.h>
 #include <pthread.h>
+#include <dirent.h>
 
 extern long tl_host_call(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
                          uint64_t *stack_args, long n_stack);
@@ -104,11 +105,32 @@ static const char *variadic_fixed(const char*n,int*fixed){
 }
 static pthread_mutex_t g_imports_lock = PTHREAD_MUTEX_INITIALIZER;
 static char *g_libs[32]; static int g_nlibs=0;
+#define MAX_GUEST_SYMS 16384
+typedef struct { char *name; uint64_t addr; } GuestSym;
+static GuestSym g_guest_syms[MAX_GUEST_SYMS]; static int g_nguest_syms=0;
+static uint64_t guest_sym_lookup(const char *name){
+    for(int i=0;i<g_nguest_syms;i++) if(!strcmp(g_guest_syms[i].name,name)) return g_guest_syms[i].addr;
+    return 0;
+}
+static void guest_sym_add(const char *name,uint64_t addr){
+    if(!addr||g_nguest_syms>=MAX_GUEST_SYMS) return;
+    if(guest_sym_lookup(name)) return;
+    g_guest_syms[g_nguest_syms].name=strdup(name);
+    g_guest_syms[g_nguest_syms].addr=addr;
+    g_nguest_syms++;
+}
 static void* g_libhandles[32];
 static void* resolve_symbol(const char *sym){
     pthread_mutex_lock(&g_imports_lock);
     const char *name=sym; if(name[0]=='_') name++; /* Mach-O leading underscore */
     for(int i=0;i<g_nimports;i++) if(!strcmp(g_imports[i].name,name)){ void *f=g_imports[i].fn; pthread_mutex_unlock(&g_imports_lock); return f; }
+    { uint64_t ga=guest_sym_lookup(name);
+      if(!ga){ char tmp[1024]; snprintf(tmp,sizeof(tmp),"_%s",name); ga=guest_sym_lookup(tmp); }
+      if(ga){
+        if(g_trace_imports) fprintf(stderr,"tl-run: import %s -> guest %#llx\n",sym,(unsigned long long)ga);
+        if(g_nimports<MAX_IMPORTS){ g_imports[g_nimports].name=strdup(name); g_imports[g_nimports].fn=(void*)(uintptr_t)ga; g_imports[g_nimports].warned=0; g_nimports++; }
+        void *gf=(void*)(uintptr_t)ga; pthread_mutex_unlock(&g_imports_lock); return gf;
+      } }
     void *fn=NULL;
     if(!g_libsystem) g_libsystem=dlopen("/usr/lib/libSystem.B.dylib",RTLD_NOW|RTLD_GLOBAL);
     if(g_libsystem) fn=dlsym(g_libsystem,name);
@@ -130,6 +152,7 @@ static void* resolve_symbol(const char *sym){
     return fn;
 }
 static const char* import_name_for_pc(uint64_t pc){
+    if(in_regions(pc,1)) return NULL; /* guest code address, not a host import */
     pthread_mutex_lock(&g_imports_lock);
     const char *res=NULL;
     for(int i=0;i<g_nimports;i++) if((uint64_t)(uintptr_t)g_imports[i].fn==pc){ res=g_imports[i].name; break; }
@@ -195,6 +218,9 @@ static uint32_t g_bind_off=0,g_bind_size=0,g_weak_off=0,g_weak_size=0,g_lazy_off
 static uint32_t g_symoff=0,g_nsyms=0,g_stroff=0,g_strsize=0;
 static uint32_t g_indirect_off=0,g_nindirect=0;
 static struct section_64 *g_sections[1024]; static int g_nsections=0;
+static uint32_t g_exports_off=0,g_exports_size=0;
+static char *g_rpaths[16]; static int g_nrpaths=0;
+static uint64_t g_dep_inits[512]; static int g_ndep_inits=0;
 static const char* sym_name(uint32_t idx){
     if(idx>=g_nsyms) return "";
     uint32_t strx=*(uint32_t*)(g_file+g_slice_off+g_symoff+ (uint64_t)idx*16);
@@ -224,6 +250,13 @@ static bool load_file(const char*path){
     g_hdr=(void*)(g_file+g_slice_off);
     if(g_hdr->magic!=MH_MAGIC_64){ fprintf(stderr,"tl-run: slice is not Mach-O 64\n"); return false; }
     if((g_hdr->cputype&0xFFFFFFu)!=12u){ fprintf(stderr,"tl-run: cpu type %#x is not arm64 - nothing to translate\n",g_hdr->cputype); return false; } /* CPU_TYPE_ARM=12, ABI64 bit stripped */
+    g_exports_off=0; g_exports_size=0; g_nrpaths=0;
+    g_chained_off=0; g_chained_size=0;
+    g_rebase_off=0; g_rebase_size=0; g_bind_off=0; g_bind_size=0;
+    g_weak_off=0; g_weak_size=0; g_lazy_off=0; g_lazy_size=0;
+    g_symoff=0; g_nsyms=0; g_stroff=0; g_strsize=0;
+    g_indirect_off=0; g_nindirect=0; g_nsections=0;
+    g_routines_init_pref=0; g_image_pref_base=0;
     /* collect load commands */
     unsigned char *p=(unsigned char*)g_hdr+sizeof(*g_hdr);
     g_nsegs=0; g_entry_pref=0;
@@ -243,9 +276,12 @@ static bool load_file(const char*path){
                 g_rebase_off=d->rebase_off; g_rebase_size=d->rebase_size;
                 g_bind_off=d->bind_off; g_bind_size=d->bind_size;
                 g_weak_off=d->weak_bind_off; g_weak_size=d->weak_bind_size;
-                g_lazy_off=d->lazy_bind_off; g_lazy_size=d->lazy_bind_size; break; }
+                g_lazy_off=d->lazy_bind_off; g_lazy_size=d->lazy_bind_size;
+                g_exports_off=d->export_off; g_exports_size=d->export_size; break; }
             case LC_SYMTAB: { struct symtab_command *s=(void*)lc; g_symoff=s->symoff; g_nsyms=s->nsyms; g_stroff=s->stroff; g_strsize=s->strsize; break; }
             case LC_DYSYMTAB: { struct dysymtab_command *d=(void*)lc; g_indirect_off=d->indirectsymoff; g_nindirect=d->nindirectsyms; break; }
+            case LC_DYLD_EXPORTS_TRIE: { struct linkedit_data_command *d=(void*)lc; g_exports_off=d->dataoff; g_exports_size=d->datasize; break; }
+            case LC_RPATH: { struct rpath_command *r=(void*)lc; if(g_nrpaths<16) g_rpaths[g_nrpaths++]=strdup((char*)lc+r->path.offset); break; }
             case LC_LOAD_DYLIB: case LC_LOAD_WEAK_DYLIB: case LC_REEXPORT_DYLIB: case LC_LOAD_UPWARD_DYLIB: {
                 struct dylib_command *d=(void*)lc;
                 if(g_nlibs<32) g_libs[g_nlibs++]=strdup((char*)lc+d->dylib.name.offset);
@@ -294,34 +330,46 @@ static int64_t sleb(const unsigned char**pp,const unsigned char*end){
 }
 static int apply_bind_stream(uint32_t off,uint32_t size,int is_rebase){
     const unsigned char *p=g_file+g_slice_off+off, *end=p+size;
-    char sym[512]={0}; uint64_t segaddr=0; uint64_t offset=0; int type=1; int64_t addend=0;
+    char sym[512]={0}; uint64_t segaddr=0; uint64_t offset=0; int64_t addend=0;
+    if(!is_rebase){
+        while(p<end){
+            unsigned char op=*p++; int opc=op>>4, imm=op&0xF;
+            switch(opc){
+                case 0: break; /* DONE: end regular / record separator lazy */
+                case 1: break; /* SET_DYLIB_ORDINAL_IMM */
+                case 2: (void)uleb(&p,end); break; /* SET_DYLIB_ORDINAL_ULEB */
+                case 3: break; /* SET_DYLIB_SPECIAL_IMM */
+                case 4: { const unsigned char*s=p; while(p<end&&*p)p++; size_t l=(size_t)(p-s); if(l>=sizeof(sym))l=sizeof(sym)-1; memcpy(sym,s,l); sym[l]=0; if(p<end)p++; break; }
+                case 5: break; /* SET_TYPE_IMM (pointer assumed) */
+                case 6: addend=sleb(&p,end); break; /* SET_ADDEND_SLEB */
+                case 7: { uint64_t offv=uleb(&p,end); segaddr=0; if(imm<g_nsegs) segaddr=g_segs[imm]->vmaddr+g_slide; offset=offv; break; }
+                case 8: offset+=uleb(&p,end); break; /* ADD_ADDR_ULEB */
+                case 9: { void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8); offset+=8; break; } /* DO_BIND */
+                case 10: { uint64_t adv=uleb(&p,end); void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8); offset+=adv+8; break; }
+                case 11: { void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8); offset+=(uint64_t)imm*8+8; break; }
+                case 12: { uint64_t cnt=uleb(&p,end), skip=uleb(&p,end); for(uint64_t i=0;i<cnt;i++){ void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8); offset+=skip+8; } break; }
+                default: fprintf(stderr,"tl-run: unsupported bind opcode %d (threaded binds not supported)\n",opc); return -1;
+            }
+        }
+        return 1;
+    }
+    /* rebase stream (different opcode numbering) */
     while(p<end){
         unsigned char op=*p++; int opc=op>>4, imm=op&0xF;
         switch(opc){
-            case 0: if(is_rebase) goto done; return 0;
-            case 1: { /* SET_SYMBOL_TRAILING_FLAGS_IMM */ const unsigned char*s=p; while(p<end&&*p){p++;} size_t l=p-s; if(l>=sizeof(sym))l=sizeof(sym)-1; memcpy(sym,s,l); sym[l]=0; p++; break; }
-            case 2: type=imm; break;
-            case 3: addend=sleb(&p,end); break;
-            case 4: { offset=uleb(&p,end); /* segment index encoded in imm? SET_SEGMENT_AND_OFFSET_ULEB: imm is seg index */ goto setseg; }
-            case 5: offset+=uleb(&p,end); break;
-            case 6: /* DO_BIND */ {
-                if(is_rebase){ /* rebase target in offset */ }
-                else { void*fn=resolve_symbol(sym); uint64_t v=(uint64_t)(uintptr_t)fn+addend; if(g_trace_imports)fprintf(stderr,"bind %s @%#llx\n",sym,(unsigned long long)(segaddr+offset)); wr_mem(segaddr+offset,v,8); }
-                break; }
-            case 7: { if(is_rebase){} else { void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=8; break; }
-            case 8: { uint64_t skip=uleb(&p,end)*8, cnt=uleb(&p,end); for(uint64_t i=0;i<cnt;i++){ if(!is_rebase){void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=skip; } break; }
-            case 9: { uint64_t skip=imm*8; if(!is_rebase){void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=skip+8; break; }
-            case 10: { uint64_t offv=uleb(&p,end); if(is_rebase){} else {void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=offv+(uint64_t)type*8; /* BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: advance by uleb + sizeof(ptr) approx type=1 */ break; }
-            default:
-            setseg: {
-                /* imm (for opcode 4) is segment ordinal; find nth non-PAGEZERO segment */
-                int idx=imm, n=0; segaddr=0;
-                for(int i=0;i<g_nsegs;i++){ if(!strcmp(g_segs[i]->segname,"__PAGEZERO")) continue; if(n==idx){ segaddr=g_segs[i]->vmaddr+g_slide; break; } n++; }
-                break; }
+            case 0: return 1;
+            case 1: break; /* SET_TYPE_IMM */
+            case 2: { uint64_t offv=uleb(&p,end); segaddr=0; if(imm<g_nsegs) segaddr=g_segs[imm]->vmaddr+g_slide; offset=offv; break; }
+            case 3: offset+=uleb(&p,end); break;
+            case 4: offset+=(uint64_t)imm*8; break;
+            case 5: for(int i=0;i<imm;i++){ uint64_t loc=segaddr+offset; wr_mem(loc,rd_mem(loc,8)+g_slide,8); offset+=8; } break;
+            case 6: { uint64_t cnt=uleb(&p,end); for(uint64_t i=0;i<cnt;i++){ uint64_t loc=segaddr+offset; wr_mem(loc,rd_mem(loc,8)+g_slide,8); offset+=8; } break; }
+            case 7: { uint64_t adv=uleb(&p,end); uint64_t loc=segaddr+offset; wr_mem(loc,rd_mem(loc,8)+g_slide,8); offset+=adv+8; break; }
+            case 8: { uint64_t cnt=uleb(&p,end), skip=uleb(&p,end); for(uint64_t i=0;i<cnt;i++){ uint64_t loc=segaddr+offset; wr_mem(loc,rd_mem(loc,8)+g_slide,8); offset+=skip+8; } break; }
+            default: fprintf(stderr,"tl-run: unsupported rebase opcode %d\n",opc); return -1;
         }
-        (void)type;
     }
-done: return 1;
+    return 1;
 }
 
 static int apply_chained(void){
@@ -728,19 +776,24 @@ static void atexit_push(uint64_t fn,uint64_t arg,uint64_t dso){
     AtexitNode *n=malloc(sizeof(*n)); n->fn=fn; n->arg=arg; n->dso=dso;
     pthread_mutex_lock(&g_atexit_lock); n->next=g_atexit_list; g_atexit_list=n; pthread_mutex_unlock(&g_atexit_lock);
 }
-static void run_guest_handler(uint64_t fn,uint64_t arg){
-    if(!g_handler_stack){
-        size_t ssz=8*1024*1024;
-        g_handler_stack=mmap(NULL,ssz,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
-        if(g_handler_stack==MAP_FAILED){ g_handler_stack=NULL; return; }
-    }
+static int ensure_handler_stack(void){
+    if(g_handler_stack) return 1;
+    size_t ssz=8*1024*1024;
+    g_handler_stack=mmap(NULL,ssz,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    return g_handler_stack!=MAP_FAILED;
+}
+static int64_t run_guest_fn2(uint64_t fn,uint64_t a0,uint64_t a1){
+    if(!ensure_handler_stack()) return 0;
     Cpu saved; memcpy(&saved,&cpu,sizeof(cpu));
     memset(&cpu,0,sizeof(cpu));
     cpu.sp=((uint64_t)(uintptr_t)g_handler_stack+8*1024*1024) & ~15ULL;
-    cpu.pc=fn; cpu.x[0]=arg; cpu.x[30]=0;
+    cpu.pc=fn; cpu.x[0]=a0; cpu.x[1]=a1; cpu.x[30]=0;
     (void)run_interp();
+    int64_t r=(int64_t)cpu.x[0];
     memcpy(&cpu,&saved,sizeof(cpu));
+    return r;
 }
+static void run_guest_handler(uint64_t fn,uint64_t arg){ (void)run_guest_fn2(fn,arg,0); }
 static void drain_atexit_filtered(uint64_t dso_filter){
     for(;;){
         AtexitNode *node=NULL;
@@ -756,7 +809,40 @@ static void drain_atexit_filtered(uint64_t dso_filter){
         free(node);
     }
 }
+static _Thread_local uint64_t tls_qsort_compar=0;
+static int guest_qsort_thunk(const void *a,const void *b){
+    return (int)(int32_t)run_guest_fn2(tls_qsort_compar,(uint64_t)(uintptr_t)a,(uint64_t)(uintptr_t)b);
+}
+static pthread_mutex_t g_pthread_once_lock = PTHREAD_MUTEX_INITIALIZER;
 static void host_call_dispatch(const char*name,void*fn){
+    if(!strcmp(name,"pthread_once")){
+        uint64_t ctrl=cpu.x[0];
+        pthread_mutex_lock(&g_pthread_once_lock);
+        uint64_t st=rd_mem(ctrl,8);
+        if(st!=2){
+            wr_mem(ctrl,1,8);
+            run_guest_handler(cpu.x[1],0);
+            wr_mem(ctrl,2,8);
+        }
+        pthread_mutex_unlock(&g_pthread_once_lock);
+        cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"qsort")){
+        tls_qsort_compar=cpu.x[3];
+        qsort((void*)(uintptr_t)cpu.x[0],(size_t)cpu.x[1],(size_t)cpu.x[2],guest_qsort_thunk);
+        cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"bsearch")){
+        uint64_t key=cpu.x[0], base=cpu.x[1], n=cpu.x[2], sz=cpu.x[3], compar=cpu.x[4];
+        uint64_t lo=0, hi=n, found=0;
+        while(lo<hi){
+            uint64_t mid=lo+(hi-lo)/2;
+            int c=(int)(int32_t)run_guest_fn2(compar,key,base+mid*sz);
+            if(c==0){ found=base+mid*sz; break; }
+            else if(c<0) hi=mid; else lo=mid+1;
+        }
+        cpu.x[0]=found; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     if(!strcmp(name,"atexit")){ atexit_push(cpu.x[0],0,0); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"__cxa_atexit")){ atexit_push(cpu.x[0],cpu.x[1],cpu.x[2]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"__cxa_finalize")){ drain_atexit_filtered(cpu.x[0]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
@@ -1024,7 +1110,7 @@ static int run_interp(void){
             set_reg(rd,sf,0,v&mask_sz(sf)); cpu.pc=next; continue;
         }
         /* ADD/SUB shifted register */
-        if((insn&0x1FE00000)==0x0B000000){
+        if((insn&0x1F200000)==0x0B000000){
             int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1, shift=(insn>>22)&3;
             int rm=(insn>>16)&31, amt=(insn>>10)&0x3F, rn=(insn>>5)&31, rd=insn&31;
             uint64_t b=get_reg(rm,sf,0);
@@ -1090,12 +1176,10 @@ static int run_interp(void){
             int rm=(insn>>16)&31, cond=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
             uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), r=0;
             bool t=cond_true(cond);
-            if(op2==0) r=t?a:b;
-            else if(op2==1) r=t?a:~b;
-            else if(op2==2) r=t?b:~a;
-            else r=t?b:~a;
-            if(op2==1&&t) r=a; if(op2==1&&!t) r=~b;
-            if(op2==2&&t) r=b; if(op2==2&&!t) r=~a;
+            if(op2==0) r=t?a:b;                    /* CSEL */
+            else if(op2==1) r=t?b:(a+1);            /* CSINC */
+            else if(op2==2) r=t?b:~a;               /* CSINV */
+            else r=t?b:(uint64_t)(-(int64_t)a);     /* CSNEG */
             set_reg(rd,sf,0,r&mask_sz(sf)); cpu.pc=next; continue;
         }
         /* Data-processing 2-source: UDIV/SDIV/LSLV/LSRV/ASRV/RORV */
@@ -1883,22 +1967,239 @@ static char* resolve_app_path(const char*path){
 }
 
 /* ---------------- setup & main ---------------- */
+
+/* ---- exports trie + guest dep image loading ---- */
+static const unsigned char* trie_uleb(const unsigned char*p,const unsigned char*end,uint64_t*v){
+    uint64_t r=0; int sh=0;
+    while(p<end){ unsigned char b=*p++; r|=(uint64_t)(b&0x7F)<<sh; if(!(b&0x80)){ *v=r; return p; } sh+=7; if(sh>63) break; }
+    *v=r; return p;
+}
+static void trie_walk(const unsigned char*trie,size_t sz,size_t node_off,char*prefix,size_t plen,uint64_t image_actual){
+    if(node_off>=sz) return;
+    const unsigned char*end=trie+sz;
+    const unsigned char*p=trie+node_off;
+    uint64_t term_size=0; p=trie_uleb(p,end,&term_size);
+    const unsigned char*term_start=p;
+    if(term_size>0){
+        const unsigned char*q=term_start; uint64_t flags=0,addr=0;
+        q=trie_uleb(q,end,&flags);
+        if(flags&0x10){ uint64_t stub=0,res=0; q=trie_uleb(q,end,&stub); q=trie_uleb(q,end,&res); addr=stub; }
+        else q=trie_uleb(q,end,&addr);
+        prefix[plen]=0;
+        guest_sym_add(prefix,image_actual+addr);
+    }
+    const unsigned char*cp=term_start+term_size;
+    if(cp>=end) return;
+    int nchild=*cp++;
+    for(int i=0;i<nchild;i++){
+        const unsigned char*lp=cp;
+        while(lp<end && *lp) lp++;
+        size_t llen=(size_t)(lp-cp);
+        if(plen+llen>=1024) return;
+        memcpy(prefix+plen,cp,llen);
+        uint64_t child_off=0; cp=trie_uleb(lp+1,end,&child_off);
+        trie_walk(trie,sz,(size_t)child_off,prefix,plen+llen,image_actual); /* child offsets are absolute from trie start */
+        if(cp>=end) break;
+    }
+}
+static void register_exports_current(void){
+    if(!g_exports_off||!g_exports_size||!g_file) return;
+    char prefix[1024]={0};
+    /* exports trie keys may or may not carry the Mach-O leading underscore;
+       register both spellings pointing at the same guest address. */
+    int before=g_nguest_syms;
+    trie_walk(g_file+g_slice_off+g_exports_off,g_exports_size,0,prefix,0,g_image_actual);
+    for(int i=before;i<g_nguest_syms;i++){
+        char tmp[1024];
+        if(g_guest_syms[i].name[0]!='_'){ snprintf(tmp,sizeof(tmp),"_");
+            /* register underscore variant too */
+            char *alt=malloc(strlen(g_guest_syms[i].name)+2); alt[0]='_'; strcpy(alt+1,g_guest_syms[i].name);
+            if(!guest_sym_lookup(alt)&&g_nguest_syms<MAX_GUEST_SYMS){ g_guest_syms[g_nguest_syms].name=alt; g_guest_syms[g_nguest_syms].addr=g_guest_syms[i].addr; g_nguest_syms++; }
+            else free(alt);
+        }
+    }
+    if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG exports registered: %d total guest syms=%d\n",g_nguest_syms-before,g_nguest_syms);
+}
+static int apply_image_binds(void){
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,PROT_READ|PROT_WRITE); }
+    int applied=0;
+    if(g_chained_off){ int r=apply_chained(); if(r<0) return -1; applied=(r>0); }
+    if(g_rebase_size && apply_bind_stream(g_rebase_off,g_rebase_size,1)<0) return -1;
+    if(g_bind_size) { if(apply_bind_stream(g_bind_off,g_bind_size,0)<0) return -1; applied=1; }
+    if(g_weak_size && apply_bind_stream(g_weak_off,g_weak_size,0)<0) return -1;
+    if(g_lazy_size && apply_bind_stream(g_lazy_off,g_lazy_size,0)<0) return -1;
+    if(!applied) apply_indirect_fallback();
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,prot_of(s->initprot)); }
+    return 0;
+}
+typedef struct {
+    unsigned char *file; size_t filesize; uint64_t slice_off; const struct mach_header_64 *hdr;
+    struct segment_command_64 *segs[64]; int nsegs;
+    struct section_64 *sections[1024]; int nsections;
+    uint64_t entry_pref,image_pref_base,slide,image_actual,routines_init_pref;
+    uint32_t chained_off,chained_size,bind_off,bind_size,weak_off,weak_size,lazy_off,lazy_size,rebase_off,rebase_size;
+    uint32_t symoff,nsyms,stroff,strsize,indirect_off,nindirect,exports_off,exports_size;
+    char *libs[32]; void *libhandles[32]; int nlibs;
+    char *rpaths[16]; int nrpaths;
+} LoaderSnap;
+static void snap_save(LoaderSnap*s){
+    s->file=g_file; s->filesize=g_filesize; s->slice_off=g_slice_off; s->hdr=g_hdr;
+    memcpy(s->segs,g_segs,sizeof(g_segs)); s->nsegs=g_nsegs;
+    memcpy(s->sections,g_sections,sizeof(g_sections)); s->nsections=g_nsections;
+    s->entry_pref=g_entry_pref; s->image_pref_base=g_image_pref_base; s->slide=g_slide; s->image_actual=g_image_actual; s->routines_init_pref=g_routines_init_pref;
+    s->chained_off=g_chained_off; s->chained_size=g_chained_size;
+    s->bind_off=g_bind_off; s->bind_size=g_bind_size; s->weak_off=g_weak_off; s->weak_size=g_weak_size;
+    s->lazy_off=g_lazy_off; s->lazy_size=g_lazy_size; s->rebase_off=g_rebase_off; s->rebase_size=g_rebase_size;
+    s->symoff=g_symoff; s->nsyms=g_nsyms; s->stroff=g_stroff; s->strsize=g_strsize;
+    s->indirect_off=g_indirect_off; s->nindirect=g_nindirect; s->exports_off=g_exports_off; s->exports_size=g_exports_size;
+    memcpy(s->libs,g_libs,sizeof(g_libs)); memcpy(s->libhandles,g_libhandles,sizeof(g_libhandles)); s->nlibs=g_nlibs;
+    memcpy(s->rpaths,g_rpaths,sizeof(g_rpaths)); s->nrpaths=g_nrpaths;
+}
+static void snap_restore(LoaderSnap*s){
+    g_file=s->file; g_filesize=s->filesize; g_slice_off=s->slice_off; g_hdr=s->hdr;
+    memcpy(g_segs,s->segs,sizeof(g_segs)); g_nsegs=s->nsegs;
+    memcpy(g_sections,s->sections,sizeof(g_sections)); g_nsections=s->nsections;
+    g_entry_pref=s->entry_pref; g_image_pref_base=s->image_pref_base; g_slide=s->slide; g_image_actual=s->image_actual; g_routines_init_pref=s->routines_init_pref;
+    g_chained_off=s->chained_off; g_chained_size=s->chained_size;
+    g_bind_off=s->bind_off; g_bind_size=s->bind_size; g_weak_off=s->weak_off; g_weak_size=s->weak_size;
+    g_lazy_off=s->lazy_off; g_lazy_size=s->lazy_size; g_rebase_off=s->rebase_off; g_rebase_size=s->rebase_size;
+    g_symoff=s->symoff; g_nsyms=s->nsyms; g_stroff=s->stroff; g_strsize=s->strsize;
+    g_indirect_off=s->indirect_off; g_nindirect=s->nindirect; g_exports_off=s->exports_off; g_exports_size=s->exports_size;
+    memcpy(g_libs,s->libs,sizeof(g_libs)); memcpy(g_libhandles,s->libhandles,sizeof(g_libhandles)); g_nlibs=s->nlibs;
+    memcpy(g_rpaths,s->rpaths,sizeof(g_rpaths)); g_nrpaths=s->nrpaths;
+}
+static LoaderSnap* dep_phase1(const char*path){
+    if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG load_dep_image %s\n",path);
+    LoaderSnap snap; snap_save(&snap);
+    LoaderSnap *ds=NULL;
+    if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep load_file...\n");
+    if(load_file(path) && map_guest()){
+        if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep mapped actual=%#llx slide=%#llx nsegs=%d\n",(unsigned long long)g_image_actual,(unsigned long long)g_slide,g_nsegs);
+        register_exports_current();
+        if(g_routines_init_pref && g_ndep_inits<512) g_dep_inits[g_ndep_inits++]=g_routines_init_pref;
+        for(int si=0;si<g_nsections;si++){
+            struct section_64 *sec=g_sections[si];
+            uint32_t stype=sec->flags&SECTION_TYPE;
+            if(stype==S_INIT_FUNC_OFFSETS){
+                uint32_t *arr=(uint32_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/4 && g_ndep_inits<512;i++) g_dep_inits[g_ndep_inits++]=g_image_actual+arr[i];
+            } else if(stype==S_MOD_INIT_FUNC_POINTERS){
+                uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/8 && g_ndep_inits<512;i++) if(arr[i]) g_dep_inits[g_ndep_inits++]=arr[i];
+            }
+        }
+        ds=malloc(sizeof(*ds)); snap_save(ds);
+        if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep exports done (phase1)\n");
+    }
+    snap_restore(&snap);
+    return ds;
+}
+static int dep_phase2(LoaderSnap*ds){
+    LoaderSnap main_snap; snap_save(&main_snap);
+    snap_restore(ds);
+    if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep applying binds chained=%u bind=%u\n",g_chained_off,g_bind_size);
+    int ok=(apply_image_binds()==0);
+    if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep binds ok=%d\n",ok);
+    snap_restore(&main_snap);
+    return ok;
+}
+static int is_system_libname(const char*n){
+    return strstr(n,"/usr/lib/libSystem")||strstr(n,"/usr/lib/libobjc")||strstr(n,"/System/Library/Frameworks/")||strstr(n,"/usr/lib/libc++")||strstr(n,"/usr/lib/libgcc")||!strcmp(n,"libSystem.B.dylib");
+}
+static int search_basename_rec(const char*dir,int depth,const char*base,char*out,size_t outsz){
+    if(depth<0) return 0;
+    DIR *d=opendir(dir); if(!d) return 0;
+    int found=0;
+    struct dirent *e;
+    while(!found && (e=readdir(d))){
+        if(!strcmp(e->d_name,".")||!strcmp(e->d_name,"..")) continue;
+        char pth[4096]; snprintf(pth,sizeof(pth),"%s/%s",dir,e->d_name);
+        struct stat st;
+        if(stat(pth,&st)!=0) continue;
+        if(S_ISREG(st.st_mode) && !strcmp(e->d_name,base)){ snprintf(out,outsz,"%s",pth); found=1; }
+        else if(S_ISDIR(st.st_mode)) found=search_basename_rec(pth,depth-1,base,out,outsz);
+    }
+    closedir(d);
+    return found;
+}
+static void path_dirname(const char*path,char*out,size_t outsz){
+    snprintf(out,outsz,"%s",path);
+    char *s=strrchr(out,'/'); if(s) *s=0; else snprintf(out,outsz,".");
+}
+static char* find_guest_lib(const char*install,const char*loader_dir,const char*exec_dir,const char*root){
+    const char*base=strrchr(install,'/'); base=base?base+1:install;
+    char cand[4096];
+    #define TRY_EXPR(...) do{ snprintf(cand,sizeof(cand),__VA_ARGS__); if(access(cand,F_OK)==0) return strdup(cand); }while(0)
+    if(install[0]=='/') TRY_EXPR("%s",install);
+    const char *tok;
+    if((tok=strstr(install,"@@HOMEBREW_CELLAR@@"))) TRY_EXPR("%s%s",root,tok+strlen("@@HOMEBREW_CELLAR@@"));
+    if((tok=strstr(install,"@@HOMEBREW_PREFIX@@"))) TRY_EXPR("%s%s",root,tok+strlen("@@HOMEBREW_PREFIX@@"));
+    if(!strncmp(install,"@rpath/",7)){
+        for(int i=0;i<g_nrpaths;i++){
+            char rp[4096]; snprintf(rp,sizeof(rp),"%s",g_rpaths[i]);
+            char *p1;
+            if((p1=strstr(rp,"@executable_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%s%s%s",exec_dir,rp,p1+strlen("@executable_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
+            if((p1=strstr(rp,"@loader_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%s%s%s",loader_dir,rp,p1+strlen("@loader_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
+            TRY_EXPR("%s/%s",rp,install+7);
+        }
+        TRY_EXPR("%s/../lib/%s",loader_dir,base);
+        TRY_EXPR("%s/../lib/%s",exec_dir,base);
+    }
+    if(!strncmp(install,"@loader_path/",13)) TRY_EXPR("%s/%s",loader_dir,install+13);
+    if(!strncmp(install,"@executable_path/",17)) TRY_EXPR("%s/%s",exec_dir,install+17);
+    if(install[0]!='/') TRY_EXPR("%s/%s",loader_dir,install);
+    #undef TRY_EXPR
+    if(search_basename_rec(root,6,base,cand,sizeof(cand))) return strdup(cand);
+    return NULL;
+}
+static void load_guest_deps(const char*exec_path){
+    char exec_dir[4096]; path_dirname(exec_path,exec_dir,sizeof(exec_dir));
+    char root[4096]; snprintf(root,sizeof(root),"%s/../../..",exec_dir); /* <root>/<formula>/<ver>/bin -> <root> */
+    typedef struct { char *install; char *loader_dir; } DepItem;
+    DepItem *queue=NULL; int nq=0,capq=0;
+    LoaderSnap *dep_snaps[64]; int g_nsnaps=0;
+    char *loaded[128]; int nloaded=0;
+    #define PUSH_DEP(inst,ldir) do{ if(nq>=capq){capq=capq?capq*2:16; queue=realloc(queue,capq*sizeof(DepItem));} queue[nq].install=strdup(inst); queue[nq].loader_dir=strdup(ldir); nq++; }while(0)
+    int main_nlibs=g_nlibs;
+    for(int i=0;i<main_nlibs;i++) if(!is_system_libname(g_libs[i])) PUSH_DEP(g_libs[i],exec_dir);
+    for(int qi=0;qi<nq;qi++){
+        const char *install=queue[qi].install;
+        int seen=0; for(int i=0;i<nloaded;i++) if(!strcmp(loaded[i],install)) seen=1;
+        if(seen) continue;
+        if(nloaded<128) loaded[nloaded++]=strdup(install);
+        char *cand=find_guest_lib(install,queue[qi].loader_dir,exec_dir,root);
+        if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep install=%s cand=%s\n",install,cand?cand:"(null)");
+        if(!cand) continue;
+        seen=0; for(int i=0;i<nloaded;i++) if(!strcmp(loaded[i],cand)) seen=1;
+        if(seen){ free(cand); continue; }
+        if(nloaded<128) loaded[nloaded++]=strdup(cand);
+        int before_libs=g_nlibs;
+        LoaderSnap *ds=dep_phase1(cand);
+        if(ds){
+            if(g_nsnaps<64) dep_snaps[g_nsnaps++]=ds; else free(ds);
+            char depdir[4096]; path_dirname(cand,depdir,sizeof(depdir));
+            /* dep libs were appended to g_libs during load_file but snapshot
+               restore truncated them; re-read from ds (its saved libs list) */
+            for(int j=before_libs;j<ds->nlibs;j++) if(!is_system_libname(ds->libs[j])) PUSH_DEP(ds->libs[j],depdir);
+        }
+        free(cand);
+    }
+    for(int i=0;i<g_nsnaps;i++){ dep_phase2(dep_snaps[i]); free(dep_snaps[i]); }
+    #undef PUSH_DEP
+    for(int i=0;i<nq;i++){ free(queue[i].install); free(queue[i].loader_dir); }
+    free(queue);
+    for(int i=0;i<nloaded;i++) free(loaded[i]);
+}
+
 static int run_mode(const char*path,int guest_argc,char**guest_argv){
     if(getenv("TL_TRACE")) g_trace=true;
     if(getenv("TL_TRACE_IMPORTS")) g_trace_imports=true;
     const char *ms=getenv("TL_MAX_STEPS"); if(ms) g_max_steps=strtoull(ms,NULL,10);
     if(!load_file(path)){ fprintf(stderr,"tl-run: failed to load %s as arm64 Mach-O\n",path); return 126; }
     if(!map_guest()) return 126;
-    /* apply relocations on mapped (RW-able? segments may be RX; mprotect temporarily) */
-    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,PROT_READ|PROT_WRITE); }
-    int applied=0;
-    if(g_chained_off){ int r=apply_chained(); if(r<0) return 126; applied=(r>0); }
-    if(g_rebase_size) apply_bind_stream(g_rebase_off,g_rebase_size,1);
-    if(g_bind_size) { apply_bind_stream(g_bind_off,g_bind_size,0); applied=1; }
-    if(g_weak_size) apply_bind_stream(g_weak_off,g_weak_size,0);
-    if(g_lazy_size) apply_bind_stream(g_lazy_off,g_lazy_size,0);
-    if(!applied) apply_indirect_fallback();
-    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,prot_of(s->initprot)); }
+    register_exports_current();
+    load_guest_deps(path);
+    if(apply_image_binds()<0) return 126;
     /* guest stack */
     size_t stacksz=8*1024*1024;
     unsigned char *stk=mmap(NULL,stacksz+0x1000,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
@@ -1937,6 +2238,7 @@ static int run_mode(const char*path,int guest_argc,char**guest_argv){
     {
         /* dyld initializers: LC_ROUTINES, then __init_offsets / __mod_init_func */
         uint64_t inits[512]; int ninits=0;
+        for(int i=0;i<g_ndep_inits && ninits<512;i++) inits[ninits++]=g_dep_inits[i];
         if(g_routines_init_pref && ninits<512) inits[ninits++]=g_routines_init_pref;
         for(int si=0;si<g_nsections;si++){
             struct section_64 *sec=g_sections[si];
