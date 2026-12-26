@@ -598,7 +598,7 @@ static void *tl_mirror_class_for(uint64_t gklass){
     p_class_addMethod_fn(cls,p_sel_registerName_fn("superclass"),(void*)tl_mirror_superclass_imp,"@@:");
     p_registerClassPair_fn(cls);
     if(tl_nmirrors<1024){ tl_mirrors[tl_nmirrors].gklass=gklass; tl_mirrors[tl_nmirrors].mclass=cls; tl_nmirrors++; }
-    if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: mirror class for guest %#llx (%s) super=%p extra=%lu\n",(unsigned long long)gklass,nmbuf,super_cls,extra);
+    if(getenv("TL_TRACE_DL")){ const char *sn=""; if(p_objc_getClass_fn){ void *lo2=dlopen("/usr/lib/libobjc.A.dylib",RTLD_NOW|RTLD_GLOBAL); if(lo2){ const char*(*f)(void*)=(const char*(*)(void*))dlsym(lo2,"object_getClassName"); if(f) sn=f(super_cls); } } fprintf(stderr,"tl-run: mirror class for guest %#llx (%s) super=%p (%s) super_sz=%u want=%u extra=%lu\n",(unsigned long long)gklass,nmbuf,super_cls,sn,super_sz,want_sz,extra); }
     return cls;
 }
 /* Allocate an instance of a guest class: mirror (host object) if its chain reaches a
@@ -1674,6 +1674,10 @@ void host_call_dispatch(const char*name,void*fn){
         int is_retain=0,is_release=0;
         for(int i=0;retain_names[i];i++) if(!strcmp(name,retain_names[i])||!strcmp(name+ (name[0]=='_'?1:0), retain_names[i])) is_retain=1;
         for(int i=0;release_names[i];i++) if(!strcmp(name,release_names[i])||!strcmp(name+ (name[0]=='_'?1:0), release_names[i])) is_release=1;
+        if(g_trace_imports&&is_release&&cpu.x[0]&&cpu.x[0]<0x100000000ULL){
+            uint64_t m80=0; if(cpu.x[20]&&cpu.x[20]>=0x100000000ULL) guest_safe_rd64(cpu.x[20]+80,&m80);
+            fprintf(stderr,"tl-run: release-small x0=%#llx lr=%#llx x19=%#llx x20=%#llx mem[x20+80]=%#llx\n",(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[30],(unsigned long long)cpu.x[19],(unsigned long long)cpu.x[20],(unsigned long long)m80);
+        }
         if((is_retain||is_release)&&guest_obj_like(cpu.x[0])){
             cpu.x[0]= is_retain? cpu.x[0]:0; cpu.pc=strip_pac(cpu.x[30]); return;
         }
