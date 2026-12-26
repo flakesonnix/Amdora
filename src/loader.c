@@ -542,3 +542,52 @@ void load_guest_deps(const char*exec_path){
     for(int i=0;i<nloaded;i++) free(loaded[i]);
 }
 
+/* ---- runtime guest image loading for dlopen intercepts (hostcall.c) ---- */
+static int rt_recurse(const char *path, LoaderSnap **snaps, int *pn,
+                      char **visited, int *nv, int depth, int capture_first, char *exec_dir, char *root){
+    if(depth>6 || *pn>=32 || *nv>=32) return 0;
+    char rp[4096];
+    const char *key = realpath(path,rp)?rp:path;
+    for(int i=0;i<*nv;i++) if(!strcmp(visited[i],key)) return 1; /* already in this load closure */
+    visited[(*nv)++]=strdup(key);
+    int before=g_nlibs;
+    LoaderSnap *ds;
+    if(capture_first){
+        g_dl_capture=NULL; g_dl_capture_n=0; g_dl_capture_cap=0; g_dl_capture_on=1;
+        ds=dep_phase1(path);
+        g_dl_capture_on=0;
+        if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: dlopen guest-load %s actual=%#llx syms(captured)=%d\n",path,ds?(unsigned long long)ds->image_actual:0,g_dl_capture_n);
+    } else ds=dep_phase1(path);
+    if(!ds) return 0;
+    snaps[(*pn)++]=ds;
+    char depdir[4096]; path_dirname(path,depdir,sizeof(depdir));
+    for(int j=before;j<ds->nlibs;j++){
+        if(is_system_libname(ds->libs[j])) continue;
+        char *cand=find_guest_lib(ds->libs[j],depdir,exec_dir,root);
+        if(cand){ rt_recurse(cand,snaps,pn,visited,nv,depth+1,0,exec_dir,root); free(cand); }
+    }
+    return 1;
+}
+uint64_t guest_load_image_at_runtime(const char *path){
+    if(!path) return 0;
+    char exec_dir[4096]; path_dirname(g_guest_exec_path?g_guest_exec_path:path,exec_dir,sizeof(exec_dir));
+    char root[4096]; snprintf(root,sizeof(root),"%s/../..",exec_dir);
+    LoaderSnap *snaps[32]; int nsnaps=0;
+    char *visited[32]; int nvis=0;
+    if(!rt_recurse(path,snaps,&nsnaps,visited,&nvis,0,1,exec_dir,root)) return 0;
+    uint64_t actual=snaps[0]->image_actual;
+    for(int i=nsnaps-1;i>=0;i--){
+        if(!dep_phase2(snaps[i])){
+            fprintf(stderr,"tl-run: dlopen: binds failed for %s\n",path);
+            return 0;
+        }
+    }
+    /* snaps are intentionally leaked: guest mappings/exports persist for process life */
+    for(int i=nsnaps-1;i>=0;i--){
+        for(int j=0;j<snaps[i]->ninits;j++){
+            int64_t rc=run_guest_fn2(snaps[i]->inits[j],0,0);
+            (void)rc;
+        }
+    }
+    return actual;
+}

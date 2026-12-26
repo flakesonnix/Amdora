@@ -38,8 +38,16 @@ uint64_t guest_sym_lookup(const char *name){
     }
     return 0;
 }
+GuestSym *g_dl_capture=NULL; int g_dl_capture_n=0, g_dl_capture_cap=0, g_dl_capture_on=0;
 void guest_sym_add(const char *name,uint64_t addr){
-    if(!addr||g_nguest_syms>=MAX_GUEST_SYMS) return;
+    if(!addr) return;
+    if(g_dl_capture_on){
+        if(g_dl_capture_n>=g_dl_capture_cap){ g_dl_capture_cap=g_dl_capture_cap?g_dl_capture_cap*2:256; g_dl_capture=realloc(g_dl_capture,g_dl_capture_cap*sizeof(GuestSym)); }
+        g_dl_capture[g_dl_capture_n].name=strdup(name);
+        g_dl_capture[g_dl_capture_n].addr=addr;
+        g_dl_capture_n++;
+    }
+    if(g_nguest_syms>=MAX_GUEST_SYMS) return;
     /* first-wins via hash membership test */
     if(!g_guest_hash_init){ memset(g_guest_hash,0xFF,sizeof(g_guest_hash)); g_guest_hash_init=1; }
     if(guest_sym_lookup(name)) return;
@@ -456,6 +464,96 @@ void drain_tlv_dtors(void){
         run_guest_handler(d.fn,d.arg);
     }
 }
+/* ---- guest dlopen/dlsym/dlclose/dlerror (agents-next/21 MVP) ---- */
+typedef struct DlImg { char *realpath; uint64_t handle; GuestSym *syms; int nsyms; int refcount; struct DlImg *next; } DlImg;
+static DlImg *g_dl_images=NULL;
+static pthread_mutex_t g_dl_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local char g_dl_error[512];
+static int dl_is_system_path(const char *path){
+    return strstr(path,"/usr/lib/")||strstr(path,"/System/Library/")||strstr(path,"/Library/Apple/");
+}
+static int dl_probe_arm64(const char *path){
+    FILE *f=fopen(path,"rb"); if(!f) return 0;
+    unsigned char h[4]; int ok=0;
+    if(fread(h,1,4,f)==4){
+        if(h[0]==0xCF&&h[1]==0xFA&&h[2]==0xED&&h[3]==0xFE){ /* thin Mach-O 64 LE */
+            uint32_t ct=0; if(fread(&ct,4,1,f)==1) ok=(ct==0x0100000C); /* CPU_TYPE_ARM64 */
+        } else if(h[0]==0xCA&&h[1]==0xFE&&h[2]==0xBA&&h[3]==0xBE){ /* fat */
+            unsigned char nb[4]; if(fread(nb,1,4,f)==4){
+                uint32_t n=((uint32_t)nb[0]<<24)|((uint32_t)nb[1]<<16)|((uint32_t)nb[2]<<8)|nb[3];
+                for(uint32_t i=0;i<n&&i<16;i++){
+                    unsigned char a[8]; if(fread(a,1,8,f)!=8) break;
+                    uint32_t ct=((uint32_t)a[0]<<24)|((uint32_t)a[1]<<16)|((uint32_t)a[2]<<8)|a[3];
+                    if(ct==0x0100000Cu){ ok=1; break; }
+                }
+            }
+        }
+    }
+    fclose(f); return ok;
+}
+static int dl_search_rec(const char *dir,int depth,const char *base,char *out,size_t outsz){
+    if(depth<0) return 0;
+    DIR *d=opendir(dir); if(!d) return 0;
+    int found=0; struct dirent *e;
+    while(!found && (e=readdir(d))){
+        if(!strcmp(e->d_name,".")||!strcmp(e->d_name,"..")) continue;
+        char pth[4096]; snprintf(pth,sizeof(pth),"%s/%s",dir,e->d_name);
+        struct stat st; if(stat(pth,&st)!=0) continue;
+        if(S_ISREG(st.st_mode)&&!strcmp(e->d_name,base)){ snprintf(out,outsz,"%s",pth); found=1; }
+        else if(S_ISDIR(st.st_mode)) found=dl_search_rec(pth,depth-1,base,out,outsz);
+    }
+    closedir(d); return found;
+}
+/* Returns malloc'd host path to an arm64 Mach-O for a guest dlopen() argument, or NULL
+   (NULL => caller falls through to generic host dlopen). */
+static char* dl_resolve_guest_path(const char *path){
+    if(!path||!*path||dl_is_system_path(path)) return NULL;
+    const char *base=strrchr(path,'/'); base=base?base+1:path;
+    char execdir[4096];
+    snprintf(execdir,sizeof(execdir),"%s",g_guest_exec_path?g_guest_exec_path:".");
+    char *s=strrchr(execdir,'/'); if(s)*s=0;
+    char cand[4096];
+    #define DL_TRY(...) do{ snprintf(cand,sizeof(cand),__VA_ARGS__); if(access(cand,F_OK)==0&&dl_probe_arm64(cand)) return strdup(cand); }while(0)
+    if(path[0]=='/') DL_TRY("%s",path);
+    if(!strncmp(path,"@rpath/",7)){
+        DL_TRY("%s/../Frameworks/%s",execdir,path+7);
+        DL_TRY("%s/%s",execdir,path+7);
+    }
+    if(!strncmp(path,"@executable_path/",17)) DL_TRY("%s/%s",execdir,path+17);
+    if(!strncmp(path,"@loader_path/",13)) DL_TRY("%s/%s",execdir,path+13);
+    if(path[0]!='/'){
+        DL_TRY("%s/%s",execdir,path);
+        DL_TRY("./%s",path);
+    }
+    DL_TRY("%s/../Frameworks/%s",execdir,base);
+    DL_TRY("%s/%s",execdir,base);
+    #undef DL_TRY
+    char root[4096]; snprintf(root,sizeof(root),"%s/../..",execdir);
+    char found[4096];
+    if(dl_search_rec(root,4,base,found,sizeof(found))&&dl_probe_arm64(found)) return strdup(found);
+    return NULL;
+}
+static DlImg* dl_find_handle(uint64_t h){
+    DlImg *r=NULL;
+    pthread_mutex_lock(&g_dl_lock);
+    for(DlImg *im=g_dl_images;im;im=im->next) if(im->handle==h){ r=im; break; }
+    pthread_mutex_unlock(&g_dl_lock);
+    return r;
+}
+static uint64_t dl_lookup_in_image(DlImg *im,const char *name){
+    char ubuf[512];
+    for(int i=0;i<im->nsyms;i++) if(!strcmp(im->syms[i].name,name)) return im->syms[i].addr;
+    if(name[0]!='_'){
+        snprintf(ubuf,sizeof(ubuf),"_%s",name);
+        for(int i=0;i<im->nsyms;i++) if(!strcmp(im->syms[i].name,ubuf)) return im->syms[i].addr;
+    }
+    return 0;
+}
+static void dl_read_guest_str(uint64_t sp,char *buf,size_t bufsz){
+    size_t i=0;
+    for(;i+1<bufsz;i++){ char c=(char)rd_mem(sp+i,1); buf[i]=c; if(!c) break; }
+    buf[bufsz-1]=0;
+}
 void host_call_dispatch(const char*name,void*fn){
     if(!strcmp(name,"NSGetExecutablePath")){
         char *buf=(char*)(uintptr_t)cpu.x[0]; uint32_t *szp=(uint32_t*)(uintptr_t)cpu.x[1];
@@ -693,9 +791,62 @@ void host_call_dispatch(const char*name,void*fn){
         memcpy(buf+21,ke+8,nlen8+1);
         cpu.x[0]=(uint64_t)(uintptr_t)buf; cpu.pc=strip_pac(cpu.x[30]); return;
     }
+
+    if(!strcmp(name,"dlopen")){
+        if(cpu.x[0]){
+            char gpath[1024]; dl_read_guest_str(cpu.x[0],gpath,sizeof(gpath));
+            char *hp=dl_resolve_guest_path(gpath);
+            if(hp){
+                char rp[4096]; const char *key=realpath(hp,rp)?rp:hp;
+                pthread_mutex_lock(&g_dl_lock);
+                DlImg *ex=NULL;
+                for(DlImg *im=g_dl_images;im;im=im->next) if(!strcmp(im->realpath,key)){ ex=im; break; }
+                if(ex){ ex->refcount++; pthread_mutex_unlock(&g_dl_lock); free(hp);
+                    cpu.x[0]=ex->handle; cpu.pc=strip_pac(cpu.x[30]); return; }
+                pthread_mutex_unlock(&g_dl_lock);
+                uint64_t actual=guest_load_image_at_runtime(hp);
+                if(!actual){
+                    snprintf(g_dl_error,sizeof(g_dl_error),"dlopen(%s): tl guest-load failed",gpath);
+                    free(hp); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return;
+                }
+                DlImg *im=calloc(1,sizeof(DlImg));
+                im->realpath=strdup(key); im->handle=actual|1; im->refcount=1;
+                im->syms=g_dl_capture; im->nsyms=g_dl_capture_n;
+                g_dl_capture=NULL; g_dl_capture_n=0; g_dl_capture_cap=0;
+                pthread_mutex_lock(&g_dl_lock);
+                im->next=g_dl_images; g_dl_images=im;
+                pthread_mutex_unlock(&g_dl_lock);
+                if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: dlopen(%s) -> guest %s handle=%#llx syms=%d\n",gpath,hp,(unsigned long long)im->handle,im->nsyms);
+                free(hp);
+                cpu.x[0]=im->handle; cpu.pc=strip_pac(cpu.x[30]); return;
+            }
+        }
+        /* else: fall through to generic host dlopen below */
+    }
+    if(!strcmp(name,"dlclose")){
+        DlImg *im=dl_find_handle(cpu.x[0]);
+        if(im){ pthread_mutex_lock(&g_dl_lock); if(im->refcount>0) im->refcount--; pthread_mutex_unlock(&g_dl_lock);
+            cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; } /* leak mapping by design */
+    }
+    if(!strcmp(name,"dlerror")){
+        if(g_dl_error[0]){ cpu.x[0]=(uint64_t)(uintptr_t)g_dl_error; g_dl_error[0]=0; }
+        else cpu.x[0]=0;
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     if(!strcmp(name,"dlsym")){
-        char buf[256]; uint64_t sp=cpu.x[1];
-        for(int i=0;i<255;i++){ char c=(char)rd_mem(sp+i,1); buf[i]=c; if(!c) break; buf[255]=0; }
+        char buf[1024]; dl_read_guest_str(cpu.x[1],buf,sizeof(buf));
+        DlImg *im=dl_find_handle(cpu.x[0]);
+        uint64_t main_handle=g_guest_image_actual?(g_guest_image_actual|1):0;
+        if(im){
+            uint64_t ga=dl_lookup_in_image(im,buf);
+            if(!ga) snprintf(g_dl_error,sizeof(g_dl_error),"dlsym(%s): symbol not found in guest image",buf);
+            cpu.x[0]=ga; cpu.pc=strip_pac(cpu.x[30]); return;
+        }
+        if(cpu.x[0]==main_handle){
+            uint64_t ga=guest_sym_lookup(buf);
+            if(!ga&&buf[0]!='_'){ char ub[1056]; snprintf(ub,sizeof(ub),"_%s",buf); ga=guest_sym_lookup(ub); }
+            cpu.x[0]=ga; cpu.pc=strip_pac(cpu.x[30]); return;
+        }
         void *r=resolve_symbol(buf);
         cpu.x[0]=(uint64_t)(uintptr_t)r; cpu.pc=strip_pac(cpu.x[30]); return;
     }

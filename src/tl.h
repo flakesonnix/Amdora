@@ -86,7 +86,7 @@ void drain_atexit_filtered(uint64_t dso_filter);
 void drain_tlv_dtors(void);
 extern char *g_libs[32]; extern int g_nlibs;
 extern void *g_libhandles[32];
-extern char *g_guest_exec_path;
+
 extern uint64_t g_guest_image_actual;
 extern int g_dep_images_count;
 
@@ -113,6 +113,11 @@ bool load_file(const char*path);
 bool map_guest(void);
 int apply_image_binds(void);
 void register_exports_current(void);
+uint64_t guest_load_image_at_runtime(const char *path);
+/* per-image dlsym capture, armed by loader.c around dep_phase1 (storage: hostcall.c) */
+extern GuestSym *g_dl_capture;
+extern int g_dl_capture_n, g_dl_capture_cap, g_dl_capture_on;
+extern char *g_guest_exec_path;
 void scan_tlv_image(void);
 void load_guest_deps(const char*exec_path);
 int prot_of(uint32_t p);
