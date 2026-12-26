@@ -80,7 +80,9 @@ static uint64_t rd_mem(uint64_t addr,int size){ /* size 1,2,4,8 */
     if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault reading %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
     g_fault_armed=1; memcpy(&v,(void*)(uintptr_t)addr,size); g_fault_armed=0; return v;
 }
+static uint64_t g_store_gen=0;
 static void wr_mem(uint64_t addr,uint64_t v,int size){
+    __atomic_fetch_add(&g_store_gen,1,__ATOMIC_RELAXED);
     CHECK_MEM(addr,size);
     if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault writing %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
     g_fault_armed=1; memcpy((void*)(uintptr_t)addr,&v,size); g_fault_armed=0;
@@ -88,7 +90,7 @@ static void wr_mem(uint64_t addr,uint64_t v,int size){
 
 /* ---------------- imports ---------------- */
 typedef struct{ char *name; void *fn; int warned; } Import;
-#define MAX_IMPORTS 4096
+#define MAX_IMPORTS 200000
 static Import g_imports[MAX_IMPORTS]; static int g_nimports=0;
 static void *g_libsystem=NULL;
 static long host_stub(void){ return 0; }
@@ -120,6 +122,9 @@ static void guest_sym_add(const char *name,uint64_t addr){
     g_nguest_syms++;
 }
 static void* g_libhandles[32];
+static char *g_guest_exec_path=NULL;
+static uint64_t g_guest_image_actual=0;
+static int g_dep_images_count=0;
 static void* resolve_symbol(const char *sym){
     pthread_mutex_lock(&g_imports_lock);
     const char *name=sym; if(name[0]=='_') name++; /* Mach-O leading underscore */
@@ -133,15 +138,30 @@ static void* resolve_symbol(const char *sym){
       } }
     void *fn=NULL;
     if(!g_libsystem) g_libsystem=dlopen("/usr/lib/libSystem.B.dylib",RTLD_NOW|RTLD_GLOBAL);
-    if(g_libsystem) fn=dlsym(g_libsystem,name);
-    if(!fn) fn=dlsym(RTLD_DEFAULT,name);
-    if(!fn){
-        for(int i=0;i<g_nlibs;i++){
-            if(!g_libhandles[i]) g_libhandles[i]=dlopen(g_libs[i],RTLD_NOW|RTLD_GLOBAL);
-            if(g_libhandles[i]){ fn=dlsym(g_libhandles[i],name); if(fn) break; }
+    {
+        static const struct { const char *from,*to; } remap[]={
+            {"stat","stat$INODE64"},{"fstat","fstat$INODE64"},{"lstat","lstat$INODE64"},
+            {"fstatat","fstatat$INODE64"},{"stat64","stat$INODE64"},{"fstat64","fstat$INODE64"},
+            {"lstat64","lstat$INODE64"},{"fstatat64","fstatat$INODE64"},
+            {"statfs","statfs$INODE64"},{"fstatfs","fstatfs$INODE64"},{"getfsstat","getfsstat$INODE64"},
+        };
+        const char *mapped=NULL;
+        for(unsigned i=0;i<sizeof(remap)/sizeof(remap[0]);i++) if(!strcmp(name,remap[i].from)){ mapped=remap[i].to; break; }
+        const char *cands[2]; int ncand=0;
+        if(mapped) cands[ncand++]=mapped;
+        cands[ncand++]=name;
+        for(int ci=0;ci<ncand&&!fn;ci++){
+            if(g_libsystem) fn=dlsym(g_libsystem,cands[ci]);
+            if(!fn) fn=dlsym(RTLD_DEFAULT,cands[ci]);
         }
+        if(!fn){
+            for(int i=0;i<g_nlibs;i++){
+                if(!g_libhandles[i]) g_libhandles[i]=dlopen(g_libs[i],RTLD_NOW|RTLD_GLOBAL);
+                if(g_libhandles[i]){ for(int ci=0;ci<ncand&&!fn;ci++) fn=dlsym(g_libhandles[i],cands[ci]); if(fn) break; }
+            }
+        }
+        if(!fn) for(int ci=0;ci<ncand&&!fn;ci++) fn=dlsym(RTLD_DEFAULT,cands[ci]);
     }
-    if(!fn) fn=dlsym(RTLD_DEFAULT,name);
     if(!fn && !strcmp(name,"dyld_stub_binder")) fn=(void*)host_stub;
     if(!fn){
         if(g_trace_imports) fprintf(stderr,"tl-run: unresolved import %s -> stub returning 0\n",sym);
@@ -814,17 +834,79 @@ static int guest_qsort_thunk(const void *a,const void *b){
     return (int)(int32_t)run_guest_fn2(tls_qsort_compar,(uint64_t)(uintptr_t)a,(uint64_t)(uintptr_t)b);
 }
 static pthread_mutex_t g_pthread_once_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int tl_once_depth=0;
 static void host_call_dispatch(const char*name,void*fn){
-    if(!strcmp(name,"pthread_once")){
-        uint64_t ctrl=cpu.x[0];
-        pthread_mutex_lock(&g_pthread_once_lock);
-        uint64_t st=rd_mem(ctrl,8);
-        if(st!=2){
-            wr_mem(ctrl,1,8);
-            run_guest_handler(cpu.x[1],0);
-            wr_mem(ctrl,2,8);
+    if(!strcmp(name,"NSGetExecutablePath")){
+        char *buf=(char*)(uintptr_t)cpu.x[0]; uint32_t *szp=(uint32_t*)(uintptr_t)cpu.x[1];
+        size_t need=g_guest_exec_path?strlen(g_guest_exec_path)+1:0;
+        if(!buf||!szp||*szp<need){ if(szp)*szp=(uint32_t)need; cpu.x[0]=(uint64_t)-1; }
+        else { memcpy(buf,g_guest_exec_path,need); *szp=(uint32_t)need; cpu.x[0]=0; }
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"dyld_get_image_name")){
+        cpu.x[0]= (cpu.x[0]==0 && g_guest_exec_path)? (uint64_t)(uintptr_t)g_guest_exec_path : 0;
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"dyld_get_image_header")){
+        cpu.x[0]= (cpu.x[0]==0)? g_guest_image_actual : 0;
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"dyld_get_image_vmaddr_slide")){
+        cpu.x[0]= (cpu.x[0]==0)? g_slide : 0;
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"dyld_image_count")){
+        cpu.x[0]=(uint64_t)(1+g_dep_images_count);
+        cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    if(!strcmp(name,"proc_pidpath")){
+        if((int)(int32_t)cpu.x[0]==getpid() && g_guest_exec_path){
+            char *buf=(char*)(uintptr_t)cpu.x[1]; size_t bufsz=cpu.x[2];
+            size_t need=strlen(g_guest_exec_path)+1;
+            if(buf&&bufsz>=need){ memcpy(buf,g_guest_exec_path,need); cpu.x[0]=need-1; }
+            else cpu.x[0]=(uint64_t)-1;
+            cpu.pc=strip_pac(cpu.x[30]); return;
         }
-        pthread_mutex_unlock(&g_pthread_once_lock);
+    }
+    if(!strcmp(name,"sysctlbyname")){
+        char nm[128]; nm[0]=0;
+        if(cpu.x[0]) for(int i=0;i<120;i++){ char c=(char)rd_mem(cpu.x[0]+(uint64_t)i,1); nm[i]=c; if(!c)break; nm[127]=0; }
+        const char *sval=NULL; int64_t ival=0; int kind=0; /*1 str 2 i32 4 enoent*/
+        if(!strcmp(nm,"hw.machine")||!strcmp(nm,"hw.machine_arch")||!strcmp(nm,"hw.cpu64bit_capable")){ if(nm[15]=='6'&&nm[16]=='4'){ival=1;kind=2;} else {sval="arm64";kind=1;} }
+        else if(!strcmp(nm,"hw.optional.arm64")||!strcmp(nm,"hw.optional.neon")||!strcmp(nm,"hw.optional.floatingpoint")){ ival=1; kind=2; }
+        else if(!strcmp(nm,"hw.cputype")){ ival=0x0100000C; kind=2; }
+        else if(!strcmp(nm,"hw.cpusubtype")){ ival=0; kind=2; }
+        else if(!strncmp(nm,"hw.optional.sse",15)||!strncmp(nm,"hw.optional.avx",15)||!strncmp(nm,"machdep.cpu.",12)||!strncmp(nm,"kern.crypto.",12)){ kind=4; }
+        if(kind){
+            uint64_t oldp=cpu.x[1]; uint64_t *oldlenp=(uint64_t*)(uintptr_t)cpu.x[2];
+            if(kind==4){ errno=ENOENT; cpu.x[0]=(uint64_t)-1; cpu.pc=strip_pac(cpu.x[30]); return; }
+            size_t need= kind==1? strlen(sval)+1 : 4;
+            if(!oldp){ if(oldlenp)*oldlenp=need; cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
+            if(!oldlenp||*oldlenp<need){ if(oldlenp)*oldlenp=need; errno=ENOMEM; cpu.x[0]=(uint64_t)-1; cpu.pc=strip_pac(cpu.x[30]); return; }
+            if(kind==1) memcpy((void*)(uintptr_t)oldp,sval,need);
+            else { uint32_t v=(uint32_t)ival; memcpy((void*)(uintptr_t)oldp,&v,4); }
+            *oldlenp=need; cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return;
+        }
+        /* else fall through to generic host call */
+    }
+    if(!strcmp(name,"pthread_once")){
+        /* per-control shadow state; never write guest control memory */
+        static struct { uint64_t ctrl; int done; } once_shadow[1024];
+        static int nshadow=0;
+        uint64_t ctrl=cpu.x[0];
+        if(tl_once_depth==0) pthread_mutex_lock(&g_pthread_once_lock);
+        tl_once_depth++;
+        int done=0;
+        for(int i=0;i<nshadow;i++) if(once_shadow[i].ctrl==ctrl){ done=once_shadow[i].done; break; }
+        if(!done && rd_mem(ctrl,8)==2){ done=2; }
+        if(!done){
+            run_guest_handler(cpu.x[1],0);
+            if(nshadow<1024){ once_shadow[nshadow].ctrl=ctrl; once_shadow[nshadow].done=1; nshadow++; }
+        } else if(nshadow<1024){
+            int found=0; for(int i=0;i<nshadow;i++) if(once_shadow[i].ctrl==ctrl) found=1;
+            if(!found && done==2){ once_shadow[nshadow].ctrl=ctrl; once_shadow[nshadow].done=1; nshadow++; }
+        }
+        if(--tl_once_depth==0) pthread_mutex_unlock(&g_pthread_once_lock);
         cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return;
     }
     if(!strcmp(name,"qsort")){
@@ -994,17 +1076,34 @@ static int run_interp(void){
     while(1){
         if(cpu.pc==0) break;
         const char *imp=import_name_for_pc(cpu.pc);
+        void *imp_fn=(void*)(uintptr_t)cpu.pc;
+        if(!imp && (cpu.pc&1)){
+            imp=import_name_for_pc(cpu.pc-1);
+            if(imp){
+                /* tagged pointer: call the canonical registered fn, NOT pc&~1
+                   (shared-cache functions legitimately start at odd VAs) */
+                pthread_mutex_lock(&g_imports_lock);
+                for(int i=0;i<g_nimports;i++) if(!strcmp(g_imports[i].name,imp)){ imp_fn=g_imports[i].fn; break; }
+                pthread_mutex_unlock(&g_imports_lock);
+                if(g_trace_imports) fprintf(stderr,"tl-run: tagged host call pc=%#llx -> import %s (%p)\n",(unsigned long long)cpu.pc,imp,imp_fn);
+            }
+        }
         if(imp){
-            /* distinguish data-import address accidentally branched to vs function: all our imports assumed callable */
-            host_call_dispatch(imp,g_imports[0].fn==NULL?NULL:(void*)(uintptr_t)cpu.pc);
-            /* note: fn pointer is exactly cpu.pc (host address stored in got) */
+            host_call_dispatch(imp,imp_fn);
             continue;
         }
         if(g_max_steps && ++steps>g_max_steps){ fprintf(stderr,"tl-run: TL_MAX_STEPS exceeded at pc=%#llx\n",(unsigned long long)cpu.pc); return 124; }
         g_cur_pc=cpu.pc;
         if(!in_regions(cpu.pc,4) && cpu.pc!=0){
             /* may be a host pointer returned by malloc etc mistakenly, or bad jump */
-            fprintf(stderr,"tl-run: pc=%#llx is not in guest memory (bad jump / unsupported host callback)\n",(unsigned long long)cpu.pc); return 126;
+            {
+                const char *near_name=NULL; uint64_t near_diff=~0ULL; uint64_t near_addr=0;
+                pthread_mutex_lock(&g_imports_lock);
+                for(int i=0;i<g_nimports;i++){ uint64_t fa=(uint64_t)(uintptr_t)g_imports[i].fn; if(fa&&fa<=cpu.pc&&cpu.pc-fa<near_diff){ near_diff=cpu.pc-fa; near_name=g_imports[i].name; near_addr=fa; } }
+                pthread_mutex_unlock(&g_imports_lock);
+                fprintf(stderr,"tl-run: pc=%#llx is not in guest memory (bad jump / unsupported host callback) lr=%#llx x16=%#llx x17=%#llx nearest_import=%s+%#llx (%#llx)\n",(unsigned long long)cpu.pc,(unsigned long long)cpu.x[30],(unsigned long long)cpu.x[16],(unsigned long long)cpu.x[17],near_name?near_name:"?",(unsigned long long)near_diff,(unsigned long long)near_addr);
+            }
+            return 126;
         }
         uint32_t insn=(uint32_t)rd_mem(cpu.pc,4);
         if(g_trace) fprintf(stderr,"pc=%#llx insn=%08x x0=%#llx x1=%#llx x8=%#llx x9=%#llx x16=%#llx x30=%#llx sp=%#llx v0lo=%#llx v0hi=%#llx v1lo=%#llx v2lo=%#llx\n",(unsigned long long)cpu.pc,insn,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.x[8],(unsigned long long)cpu.x[9],(unsigned long long)cpu.x[16],(unsigned long long)cpu.x[30],(unsigned long long)cpu.sp,(unsigned long long)cpu.v[0][0],(unsigned long long)cpu.v[0][1],(unsigned long long)cpu.v[1][0],(unsigned long long)cpu.v[2][0]);
@@ -1686,6 +1785,162 @@ static int run_interp(void){
             if(opc==13 && size==3){ sv_d(rd,fabs(gv_d(rn)-gv_d(rm))); cpu.pc=next; continue; }
             goto undef;
         }
+        /* ---- atomics: exclusive / acquire-release / CAS / AMO ---- */
+        if(((insn>>24)&0x3F)==0x08){
+            int asize=(insn>>30)&3; int o2=(insn>>23)&1, L=(insn>>22)&1, o1=(insn>>21)&1;
+            int rs=(insn>>16)&31, o0=(insn>>15)&1, rt2=(insn>>10)&31;
+            int rn=(insn>>5)&31, rt=insn&31;
+            uint64_t addr=get_reg(rn,1,1);
+            int sz=1<<asize;
+            static _Thread_local uint64_t tls_res_addr=0, tls_res_gen=0;
+            static pthread_mutex_t atomic_lock = PTHREAD_MUTEX_INITIALIZER;
+            if(o2==1 && o1==1){
+                /* CAS single: compare Rs, store Rt, Rs = old */
+                uint64_t expv=get_reg(rs,1,0), cur=0; int ok=0;
+                if(sz==1){ uint8_t e=(uint8_t)expv; ok=__atomic_compare_exchange_n((uint8_t*)(uintptr_t)addr,&e,(uint8_t)get_reg(rt,1,0),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); cur=e; }
+                else if(sz==2){ uint16_t e=(uint16_t)expv; ok=__atomic_compare_exchange_n((uint16_t*)(uintptr_t)addr,&e,(uint16_t)get_reg(rt,1,0),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); cur=e; }
+                else if(sz==4){ uint32_t e=(uint32_t)expv; ok=__atomic_compare_exchange_n((uint32_t*)(uintptr_t)addr,&e,(uint32_t)get_reg(rt,1,0),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); cur=e; }
+                else { uint64_t e=expv; ok=__atomic_compare_exchange_n((uint64_t*)(uintptr_t)addr,&e,get_reg(rt,1,0),0,__ATOMIC_SEQ_CST,__ATOMIC_SEQ_CST); cur=e; }
+                (void)ok;
+                set_reg(rs,1,0,cur);
+                cpu.pc=next; continue;
+            }
+            if(o2==0 && o1==1){
+                if(rs==31) goto undef; /* LDXP/STXP pair exclusives: not yet */
+                /* CASP pair (pair size = bit30) */
+                int pair64=(insn>>30)&1;
+                pthread_mutex_lock(&atomic_lock);
+                if(pair64){
+                    unsigned __int128 expv=((unsigned __int128)get_reg((rs+1)&31,1,0)<<64)|get_reg(rs,1,0);
+                    unsigned __int128 curv; memcpy(&curv,(void*)(uintptr_t)addr,16);
+                    if(curv==expv){ unsigned __int128 des=((unsigned __int128)get_reg((rt+1)&31,1,0)<<64)|get_reg(rt,1,0); memcpy((void*)(uintptr_t)addr,&des,16); }
+                    set_reg(rs,1,0,(uint64_t)curv); set_reg((rs+1)&31,1,0,(uint64_t)(curv>>64));
+                } else {
+                    uint64_t expv=((uint64_t)(uint32_t)get_reg((rs+1)&31,1,0)<<32)|(uint32_t)get_reg(rs,1,0);
+                    uint64_t curv; memcpy(&curv,(void*)(uintptr_t)addr,8);
+                    if(curv==expv){ uint64_t des=((uint64_t)(uint32_t)get_reg((rt+1)&31,1,0)<<32)|(uint32_t)get_reg(rt,1,0); memcpy((void*)(uintptr_t)addr,&des,8); }
+                    set_reg(rs,1,0,(uint32_t)curv); set_reg((rs+1)&31,1,0,(uint32_t)(curv>>32));
+                }
+                pthread_mutex_unlock(&atomic_lock);
+                cpu.pc=next; continue;
+            }
+            if(o2==0 && o1==0){
+                if(rt2!=31) goto undef; /* pair exclusives without o1: reserved/undef */
+                /* LDXR/LDAXR (L=1) or STXR/STLXR (L=0) */
+                if(L){
+                    uint64_t v=rd_mem(addr,sz);
+                    tls_res_addr=addr; tls_res_gen=__atomic_load_n(&g_store_gen,__ATOMIC_RELAXED);
+                    set_reg(rt,asize==3,0,v);
+                } else {
+                    pthread_mutex_lock(&atomic_lock);
+                    int ok = (tls_res_addr==addr && tls_res_gen==g_store_gen);
+                    if(ok){ uint64_t v=get_reg(rt,1,0); if(sigsetjmp(g_fault_jb,1)){ pthread_mutex_unlock(&atomic_lock); fprintf(stderr,"tl-run: guest memory fault writing %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); } g_fault_armed=1; memcpy((void*)(uintptr_t)addr,&v,sz); g_fault_armed=0; }
+                    tls_res_addr=0;
+                    pthread_mutex_unlock(&atomic_lock);
+                    set_reg(rs,0,0,ok?0:1);
+                }
+                cpu.pc=next; continue;
+            }
+            if(o2==1 && o1==0){
+                /* LDAR (L=1) / STLR (L=0) */
+                if(L){
+                    uint64_t v=0;
+                    if(sz==1) v=__atomic_load_n((uint8_t*)(uintptr_t)addr,__ATOMIC_SEQ_CST);
+                    else if(sz==2) v=__atomic_load_n((uint16_t*)(uintptr_t)addr,__ATOMIC_SEQ_CST);
+                    else if(sz==4) v=__atomic_load_n((uint32_t*)(uintptr_t)addr,__ATOMIC_SEQ_CST);
+                    else v=__atomic_load_n((uint64_t*)(uintptr_t)addr,__ATOMIC_SEQ_CST);
+                    set_reg(rt,asize==3,0,v);
+                } else {
+                    uint64_t v=get_reg(rt,1,0);
+                    if(sz==1) __atomic_store_n((uint8_t*)(uintptr_t)addr,(uint8_t)v,__ATOMIC_SEQ_CST);
+                    else if(sz==2) __atomic_store_n((uint16_t*)(uintptr_t)addr,(uint16_t)v,__ATOMIC_SEQ_CST);
+                    else if(sz==4) __atomic_store_n((uint32_t*)(uintptr_t)addr,(uint32_t)v,__ATOMIC_SEQ_CST);
+                    else __atomic_store_n((uint64_t*)(uintptr_t)addr,v,__ATOMIC_SEQ_CST);
+                    __atomic_fetch_add(&g_store_gen,1,__ATOMIC_RELAXED);
+                }
+                cpu.pc=next; continue;
+            }
+            goto undef;
+        }
+        if(((insn>>24)&0x3F)==0x38 && ((insn>>21)&1) && ((insn>>10)&3)==0){
+            /* AMO: SWP/LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/LDAPR */
+            int asize=(insn>>30)&3, opc=(insn>>12)&15;
+            int rs=(insn>>16)&31, rn=(insn>>5)&31, rt=insn&31;
+            uint64_t addr=get_reg(rn,1,1);
+            int sz=1<<asize;
+            uint64_t srcv=get_reg(rs,1,0);
+            uint64_t oldv=0;
+            if(opc==12){ /* LDAPR (Rs=31): plain acquire load */
+                oldv=rd_mem(addr,sz);
+                set_reg(rt,asize==3,0,oldv);
+                cpu.pc=next; continue;
+            }
+            switch(sz){
+                case 1: {
+                    uint8_t s=(uint8_t)srcv,o2=0;
+                    switch(opc){
+                        case 0: o2=__atomic_fetch_add((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 1: o2=__atomic_fetch_and((uint8_t*)(uintptr_t)addr,(uint8_t)~s,__ATOMIC_SEQ_CST); break;
+                        case 2: o2=__atomic_fetch_xor((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 3: o2=__atomic_fetch_or((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 4: o2=__atomic_fetch_max((int8_t*)(uintptr_t)addr,(int8_t)s,__ATOMIC_SEQ_CST); break;
+                        case 5: o2=__atomic_fetch_min((int8_t*)(uintptr_t)addr,(int8_t)s,__ATOMIC_SEQ_CST); break;
+                        case 6: o2=__atomic_fetch_max((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 7: o2=__atomic_fetch_min((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 8: o2=__atomic_exchange_n((uint8_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        default: goto undef;
+                    }
+                    oldv=o2; break; }
+                case 2: {
+                    uint16_t s=(uint16_t)srcv,o2=0;
+                    switch(opc){
+                        case 0: o2=__atomic_fetch_add((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 1: o2=__atomic_fetch_and((uint16_t*)(uintptr_t)addr,(uint16_t)~s,__ATOMIC_SEQ_CST); break;
+                        case 2: o2=__atomic_fetch_xor((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 3: o2=__atomic_fetch_or((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 4: o2=__atomic_fetch_max((int16_t*)(uintptr_t)addr,(int16_t)s,__ATOMIC_SEQ_CST); break;
+                        case 5: o2=__atomic_fetch_min((int16_t*)(uintptr_t)addr,(int16_t)s,__ATOMIC_SEQ_CST); break;
+                        case 6: o2=__atomic_fetch_max((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 7: o2=__atomic_fetch_min((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 8: o2=__atomic_exchange_n((uint16_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        default: goto undef;
+                    }
+                    oldv=o2; break; }
+                case 4: {
+                    uint32_t s=(uint32_t)srcv,o2=0;
+                    switch(opc){
+                        case 0: o2=__atomic_fetch_add((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 1: o2=__atomic_fetch_and((uint32_t*)(uintptr_t)addr,(uint32_t)~s,__ATOMIC_SEQ_CST); break;
+                        case 2: o2=__atomic_fetch_xor((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 3: o2=__atomic_fetch_or((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 4: o2=__atomic_fetch_max((int32_t*)(uintptr_t)addr,(int32_t)s,__ATOMIC_SEQ_CST); break;
+                        case 5: o2=__atomic_fetch_min((int32_t*)(uintptr_t)addr,(int32_t)s,__ATOMIC_SEQ_CST); break;
+                        case 6: o2=__atomic_fetch_max((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 7: o2=__atomic_fetch_min((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 8: o2=__atomic_exchange_n((uint32_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        default: goto undef;
+                    }
+                    oldv=o2; break; }
+                default: {
+                    uint64_t s=srcv,o2=0;
+                    switch(opc){
+                        case 0: o2=__atomic_fetch_add((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 1: o2=__atomic_fetch_and((uint64_t*)(uintptr_t)addr,~s,__ATOMIC_SEQ_CST); break;
+                        case 2: o2=__atomic_fetch_xor((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 3: o2=__atomic_fetch_or((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 4: o2=__atomic_fetch_max((int64_t*)(uintptr_t)addr,(int64_t)s,__ATOMIC_SEQ_CST); break;
+                        case 5: o2=__atomic_fetch_min((int64_t*)(uintptr_t)addr,(int64_t)s,__ATOMIC_SEQ_CST); break;
+                        case 6: o2=__atomic_fetch_max((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 7: o2=__atomic_fetch_min((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        case 8: o2=__atomic_exchange_n((uint64_t*)(uintptr_t)addr,s,__ATOMIC_SEQ_CST); break;
+                        default: goto undef;
+                    }
+                    oldv=o2; break; }
+            }
+            __atomic_fetch_add(&g_store_gen,1,__ATOMIC_RELAXED);
+            set_reg(rt,asize==3,0,oldv);
+            cpu.pc=next; continue;
+        }
         /* Load/store unsigned immediate / unscaled / pre-post / register offset */
         if(((insn>>24)&0x3F)==0x39 || ((insn>>24)&0x3F)==0x38){
             int size=(insn>>30)&3, opc=(insn>>22)&3;
@@ -2094,6 +2349,7 @@ static LoaderSnap* dep_phase1(const char*path){
             }
         }
         ds=malloc(sizeof(*ds)); snap_save(ds);
+        g_dep_images_count++;
         if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep exports done (phase1)\n");
     }
     snap_restore(&snap);
@@ -2203,6 +2459,11 @@ static int run_mode(const char*path,int guest_argc,char**guest_argv){
     const char *ms=getenv("TL_MAX_STEPS"); if(ms) g_max_steps=strtoull(ms,NULL,10);
     if(!load_file(path)){ fprintf(stderr,"tl-run: failed to load %s as arm64 Mach-O\n",path); return 126; }
     if(!map_guest()) return 126;
+    {
+        char rp[4096];
+        g_guest_exec_path = realpath(path,rp)? strdup(rp) : strdup(path);
+        g_guest_image_actual = g_image_actual;
+    }
     register_exports_current();
     load_guest_deps(path);
     if(apply_image_binds()<0) return 126;
