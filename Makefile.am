@@ -1,22 +1,27 @@
 AM_CFLAGS = -O2 -g -Wall -Wextra -Wno-unused-parameter -arch x86_64 -isysroot $(SDK)
 
-bin_PROGRAMS = tl
-tl_SOURCES = src/memory.c src/loader.c src/interp.c src/hostcall.c src/main.c src/tl.h
-tl_LDADD = host_call.o
+# Default build is the Rust port (Cargo workspace at the repo root; the
+# interpreter/loader/hostcall slices live in rust-port/*.rs, assembled by
+# src/lib.rs). The C sources in src/*.c remain in-tree as the reference
+# oracle but are no longer compiled by default.
+.PHONY: cargo-build FORCE
 
-host_call.o: src/host_call.s
-	$(CC) $(AM_CFLAGS) -c $(srcdir)/src/host_call.s -o $@
+all-local: cargo-build tl-run tl-info tl-list-imports
 
-all-local: tl-run tl-info tl-list-imports
+cargo-build: FORCE
+	SDKROOT=$(SDK) $(CARGO) build --manifest-path $(srcdir)/Cargo.toml --target-dir $(abs_builddir)/target --target x86_64-apple-darwin --profile release
+	cp $(abs_builddir)/target/x86_64-apple-darwin/release/tl $(abs_builddir)/tl
 
-tl-run tl-info tl-list-imports: tl
+tl-run tl-info tl-list-imports: cargo-build
 	cp tl $@
 
 install-exec-hook:
+	$(INSTALL_PROGRAM) $(abs_builddir)/target/x86_64-apple-darwin/release/tl $(DESTDIR)$(bindir)/tl
 	for b in tl-run tl-info tl-list-imports; do cp $(DESTDIR)$(bindir)/tl $(DESTDIR)$(bindir)/$$b; done
 
 clean-local:
 	rm -f tl-run tl-info tl-list-imports
+	rm -rf $(abs_builddir)/target
 
 TESTS_ENVIRONMENT = SRCDIR='$(abs_srcdir)' BUILDDIR='$(abs_builddir)'
 TESTS = tests/run-tests.sh
@@ -35,3 +40,5 @@ app:
 	cp apps/MiniApp/Info.plist build/MiniApp.app/Contents/Info.plist
 	codesign --force --sign - build/MiniApp.app 2>/dev/null || true
 	@echo "Built build/MiniApp.app - run with: ./tl-run build/MiniApp.app"
+
+FORCE:

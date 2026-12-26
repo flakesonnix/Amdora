@@ -27,3 +27,4 @@ src/.dirstamp
 test-suite.log
 tests/*.log
 tests/*.trs
+/target/
