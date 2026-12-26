@@ -98,7 +98,7 @@ formula above verbatim.
 | U | size | opc | Instruction | Q meaning |
 |---|---|---|---|---|
 | 1 | 01 | 0000 | `MLA` `.4H`(Q0)/`.8H`(Q1) | dest width |
-| 1 | 10 | 0000 | `MLA` `.2S`/`1`.4S` | dest width |
+| 1 | 10 | 0000 | `MLA` `.2S`/`.4S` | dest width |
 | 1 | 01 | 0100 | `MLS` `.4H`/`.8H` | dest width |
 | 1 | 10 | 0100 | `MLS` `.2S`/`.4S` | dest width |
 | 0 | 01 | 0010 | `SMLAL` `.4S` from `.4H` | src half (…2 = upper) |
@@ -148,7 +148,7 @@ Notes:
 6f622820  umlal2 v0.4s, v1.8h, v2.h[6]
 6f626820  umlsl2 v0.4s, v1.8h, v2.h[6]
 0fa22020  smlal  v0.2d, v1.2s, v2.s[1]
-2fa22020  umlal  v0.2d, v1.2d… (v2.s[1])
+2fa22020  umlal  v0.2d, v1.2s, v2.s[1]
 4fa22820  smlal2 v0.2d, v1.4s, v2.s[3]
 6fa22820  umlal2 v0.2d, v1.4s, v2.s[3]
 0fa26020  smlsl  v0.2d, v1.2s, v2.s[1]
@@ -157,8 +157,7 @@ Notes:
 
 (Full sweep also verified e.g. `mla v0.8h,…,v2.h[7]` = `6f720820`,
 `mla v0.4s,…,v2.s[3]` = `6fa20820`, `smlal v0.4s,…,v2.h[7]` =
-`0f722820`.) One typo-guard: the `umlal .2d` line above is
-`umlal v0.2d, v1.2s, v2.s[1]` = `2fa22020`.
+`0f722820`.)
 
 ## 4. Semantics
 
@@ -281,7 +280,7 @@ if(((insn>>24)&0x1F)==0x0F && ((insn>>10)&1)==0){
 }
 ```
 
-Deadlock-avoidance notes for the implementer:
+Pitfalls for the implementer:
 
 - Do **not** put `goto undef` on the fall-through path: the
   `0x0F`/bit10=0 space is shared with every sibling by-element spec.
