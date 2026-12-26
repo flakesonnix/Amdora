@@ -1616,7 +1616,7 @@ static int str_looks_classic(uint64_t a){
         uint64_t cap=w2&0x7FFFFFFFFFFFFFFFULL;
         if(!data||size>cap||cap>(1ULL<<31)) return 0;
         if(size>=8){
-            uint64_t tail; if(!guest_safe_rd64(data+size-8,&tail)) return 0;
+            uint64_t tail; if(!guest_safe_rd64(data+(size&~7ULL),&tail)) return 0;
             unsigned char tb[8]; memcpy(tb,&tail,8); if(tb[size%8]!=0) return 0;
         } else {
             uint64_t w; if(!guest_safe_rd64(data,&w)) return 0;
@@ -2228,6 +2228,8 @@ void host_call_dispatch(const char*name,void*fn){
         for(int i=0;i<8;i++) sbuf[i]=guest_stack_slot(cpu.sp,i);
         sargs=sbuf; ns=8;
     }
+    if(g_trace_imports&&(!strcmp(name,"_ZdlPvm")||!strcmp(name,"_ZdlPv"))&&cpu.x[0]<0x100000000ULL)
+        fprintf(stderr,"tl-run: delete-small ptr=%#llx size=%#llx lr=%#llx pc=%#llx\n",(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.x[30],(unsigned long long)g_cur_pc);
     uint64_t ret_pc=cpu.x[30];
     if(g_trace_imports) fprintf(stderr,"tl-run: call %s(%#llx,%#llx,%#llx,%#llx) -> ret %#llx\n",name,(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],(unsigned long long)a[3],(unsigned long long)ret_pc);
     long r=tl_host_call(fn,a[0],a[1],a[2],a[3],a[4],a[5],sargs,ns);
