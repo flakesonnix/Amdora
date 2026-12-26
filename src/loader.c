@@ -449,7 +449,7 @@ static int dep_phase2(LoaderSnap*ds){
     return ok;
 }
 static int is_system_libname(const char*n){
-    return strstr(n,"/usr/lib/libSystem")||strstr(n,"/usr/lib/libobjc")||strstr(n,"/System/Library/Frameworks/")||strstr(n,"/usr/lib/libc++")||strstr(n,"/usr/lib/libgcc")||!strcmp(n,"libSystem.B.dylib");
+    return strstr(n,"libSDL2")||strstr(n,"libSDL3")||strstr(n,"/usr/lib/libSystem")||strstr(n,"/usr/lib/libobjc")||strstr(n,"/System/Library/Frameworks/")||strstr(n,"/usr/lib/libc++")||strstr(n,"/usr/lib/libgcc")||!strcmp(n,"libSystem.B.dylib");
 }
 static int search_basename_rec(const char*dir,int depth,const char*base,char*out,size_t outsz){
     if(depth<0) return 0;
@@ -483,8 +483,8 @@ static char* find_guest_lib(const char*install,const char*loader_dir,const char*
         for(int i=0;i<g_nrpaths;i++){
             char rp[4096]; snprintf(rp,sizeof(rp),"%s",g_rpaths[i]);
             char *p1;
-            if((p1=strstr(rp,"@executable_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%s%s%s",exec_dir,rp,p1+strlen("@executable_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
-            if((p1=strstr(rp,"@loader_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%s%s%s",loader_dir,rp,p1+strlen("@loader_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
+            if((p1=strstr(rp,"@executable_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%.*s%s%s",(int)(p1-rp),rp,exec_dir,p1+strlen("@executable_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
+            if((p1=strstr(rp,"@loader_path"))) { char tmp[4096]; snprintf(tmp,sizeof(tmp),"%.*s%s%s",(int)(p1-rp),rp,loader_dir,p1+strlen("@loader_path")); snprintf(rp,sizeof(rp),"%s",tmp); }
             TRY_EXPR("%s/%s",rp,install+7);
         }
         TRY_EXPR("%s/../lib/%s",loader_dir,base);

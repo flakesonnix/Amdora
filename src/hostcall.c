@@ -73,6 +73,22 @@ void* resolve_symbol(const char *sym){
         if(g_nimports<MAX_IMPORTS){ g_imports[g_nimports].name=strdup(name); g_imports[g_nimports].fn=(void*)tl_tlv_bootstrap_host; g_imports[g_nimports].warned=0; g_nimports++; }
         void *f=(void*)tl_tlv_bootstrap_host; pthread_mutex_unlock(&g_imports_lock); return f;
     }
+    if(!strncmp(name,"SDL",3)){
+        static void *sdl2h=NULL,*sdl3h=NULL; static int sdl_tried=0;
+        if(!sdl_tried){ sdl_tried=1;
+            sdl2h=dlopen("/usr/local/lib/libSDL2-2.0.0.dylib",RTLD_NOW|RTLD_GLOBAL);
+            sdl3h=dlopen("/usr/local/lib/libSDL3.dylib",RTLD_NOW|RTLD_GLOBAL);
+            if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: host SDL tier compat=%p sdl3=%p\n",sdl2h,sdl3h);
+        }
+        void *sfn=NULL;
+        if(sdl2h) sfn=dlsym(sdl2h,name);
+        if(!sfn&&sdl3h) sfn=dlsym(sdl3h,name);
+        if(sfn){
+            if(g_trace_imports) fprintf(stderr,"tl-run: import %s -> hostSDL %p\n",sym,sfn);
+            if(g_nimports<MAX_IMPORTS){ g_imports[g_nimports].name=strdup(name); g_imports[g_nimports].fn=sfn; g_imports[g_nimports].warned=0; g_nimports++; }
+            pthread_mutex_unlock(&g_imports_lock); return sfn;
+        }
+    }
     { uint64_t ga=guest_sym_lookup(name);
       if(!ga){ char tmp[1024]; snprintf(tmp,sizeof(tmp),"_%s",name); ga=guest_sym_lookup(tmp); }
       if(ga){
@@ -554,6 +570,50 @@ static void dl_read_guest_str(uint64_t sp,char *buf,size_t bufsz){
     for(;i+1<bufsz;i++){ char c=(char)rd_mem(sp+i,1); buf[i]=c; if(!c) break; }
     buf[bufsz-1]=0;
 }
+/* libc++ basic_string layout mismatch: guest code was compiled with the classic
+   layout (short: data@0, size/is_long in byte 23; long: data@0,size@8,cap63/is_long@16+63bit)
+   while host libc++ (macOS 15, abi ne190102) uses the alternate layout
+   (short: size/is_long in byte 0, data@1; long: is_long/cap@0, size@8, data@16).
+   Convert guest string objects to alternate before host calls, back afterwards. */
+static void str_c2a(unsigned char *p){
+    if(p[23]&0x80){ uint64_t data,size,w2; memcpy(&data,p,8); memcpy(&size,p+8,8); memcpy(&w2,p+16,8);
+        uint64_t nw0=(w2&0x7FFFFFFFFFFFFFFEULL)|1; /* host layout stores cap/endian_factor(2) in bits1..63: word = is_long | cap (cap even) */
+        memcpy(p,&nw0,8); memcpy(p+8,&size,8); memcpy(p+16,&data,8);
+    } else { unsigned sz=p[23]&0x7F; if(sz>22) sz=22; unsigned char buf[24]; memcpy(buf,p,24);
+        memset(p,0,24); p[0]=(unsigned char)(sz<<1); memcpy(p+1,buf,sz);
+    }
+}
+static void str_a2c(unsigned char *p){
+    uint64_t w0; memcpy(&w0,p,8);
+    if(w0&1){ uint64_t cap=(w0>>1)<<1,size,data; memcpy(&size,p+8,8); memcpy(&data,p+16,8); /* host cap field is actual/2 */
+        uint64_t w2=cap|(1ULL<<63);
+        memcpy(p,&data,8); memcpy(p+8,&size,8); memcpy(p+16,&w2,8);
+    } else { unsigned sz=(unsigned)(p[0]>>1); if(sz>22) sz=22; unsigned char buf[24]; memcpy(buf,p,24);
+        memset(p,0,24); memcpy(p,buf+1,sz); p[23]=(unsigned char)sz;
+    }
+}
+static void str_sanity(const unsigned char *p, const char *tag, const char *fn){
+    if(!getenv("TL_STR_SANITY")) return;
+    int bad=0;
+    if(p[23]&0x80){
+        uint64_t data,size,w2; memcpy(&data,p,8); memcpy(&size,p+8,8); memcpy(&w2,p+16,8);
+        uint64_t cap=w2&0x7FFFFFFFFFFFFFFFULL;
+        if(size>cap||cap>(1ULL<<31)||!data) bad=1;
+        else if(((unsigned char*)(uintptr_t)data)[size]!=0) bad=2;
+    } else {
+        unsigned sz=p[23]&0x7F;
+        if(sz>22||p[sz]!=0) bad=3;
+    }
+    if(bad){
+        fprintf(stderr,"STRSANITY tag=%s fn=%s bad=%d obj=%p bytes:",tag,fn,bad,(void*)p);
+        for(int i=0;i<24;i++) fprintf(stderr," %02x",p[i]);
+        fprintf(stderr,"\n");
+        /* don't abort: first violation of interest is printed; abort_on_first via env */
+        if(getenv("TL_STR_SANITY_ABORT")) abort();
+    }
+}
+static int str_obj_ok(uint64_t a){ return a!=0; } /* this/out pointers from guest code are valid by construction (guest regions or host heap where guest new landed) */
+
 void host_call_dispatch(const char*name,void*fn){
     if(!strcmp(name,"NSGetExecutablePath")||!strcmp(name,"_NSGetExecutablePath")){
         char *buf=(char*)(uintptr_t)cpu.x[0]; uint32_t *szp=(uint32_t*)(uintptr_t)cpu.x[1];
@@ -795,6 +855,12 @@ void host_call_dispatch(const char*name,void*fn){
     if(!strcmp(name,"dlopen")){
         if(cpu.x[0]){
             char gpath[1024]; dl_read_guest_str(cpu.x[0],gpath,sizeof(gpath));
+            if(strstr(gpath,"libSDL")){
+                const char *hostp=strstr(gpath,"libSDL3")?"/usr/local/lib/libSDL3.dylib":"/usr/local/lib/libSDL2-2.0.0.dylib";
+                void *hh=dlopen(hostp,RTLD_NOW|RTLD_GLOBAL);
+                if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: dlopen(%s) -> hostSDL %s handle=%p\n",gpath,hostp,hh);
+                cpu.x[0]=(uint64_t)(uintptr_t)hh; cpu.pc=strip_pac(cpu.x[30]); return;
+            }
             char *hp=dl_resolve_guest_path(gpath);
             if(hp){
                 char rp[4096]; const char *key=realpath(hp,rp)?rp:hp;
@@ -836,6 +902,7 @@ void host_call_dispatch(const char*name,void*fn){
     if(!strcmp(name,"dlsym")){
         char buf[1024]; dl_read_guest_str(cpu.x[1],buf,sizeof(buf));
         DlImg *im=dl_find_handle(cpu.x[0]);
+        if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: dlsym(handle=%#llx,name=%s) guestimg=%d\n",(unsigned long long)cpu.x[0],buf,im!=NULL);
         uint64_t main_handle=g_guest_image_actual?(g_guest_image_actual|1):0;
         if(im){
             uint64_t ga=dl_lookup_in_image(im,buf);
@@ -862,6 +929,81 @@ void host_call_dispatch(const char*name,void*fn){
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
     { int fx=-1; if(variadic_fixed(name,&fx) && try_printf_fp(name,fn,fx)) return; }
+    if(strstr(name,"__fs10filesystem")){
+        /* std::filesystem::path starts with a basic_string (classic in guest, alternate in host).
+           x0 is always a path* here (member this or free-function first arg); convert its string. */
+        int conv_x1 = strstr(name,"ERKS")!=NULL && cpu.x[1]!=cpu.x[0] && str_obj_ok(cpu.x[1]);
+        if(str_obj_ok(cpu.x[0])) str_c2a((unsigned char*)(uintptr_t)cpu.x[0]);
+        if(conv_x1) str_c2a((unsigned char*)(uintptr_t)cpu.x[1]);
+        int sret_status = strstr(name,"__statusE")||strstr(name,"symlink_statusE");
+        if(sret_status){ /* returns file_status (2 enums = 8 bytes) via sret */
+            unsigned char tmp[16]; memset(tmp,0,sizeof(tmp));
+            tl_host_call(fn,(long)(uintptr_t)tmp,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],NULL,0);
+            if(str_obj_ok(cpu.x[0])) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]);
+            if(cpu.x[8]!=0) memcpy((void*)(uintptr_t)cpu.x[8],tmp,8);
+            cpu.x[0]=cpu.x[8]; cpu.pc=strip_pac(cpu.x[30]); return;
+        }
+        int sret_path = strstr(name,"10__filenameE")||strstr(name,"13__parent_pathE")||strstr(name,"16__root_directoryE")||strstr(name,"9extensionE")||strstr(name,"4stemE")||strstr(name,"12__root_nameE")||strstr(name,"10root_pathE");
+        int sret_string = strstr(name,"6stringB")!=NULL;
+        if(sret_path||sret_string){
+            unsigned char tmp[64]; memset(tmp,0,sizeof(tmp));
+            tl_host_call(fn,(long)(uintptr_t)tmp,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],NULL,0);
+            if(str_obj_ok(cpu.x[0])) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]);
+            if(conv_x1) str_a2c((unsigned char*)(uintptr_t)cpu.x[1]);
+            int sz=sret_path?32:24;
+            if(cpu.x[8]!=0){
+                memcpy((void*)(uintptr_t)cpu.x[8],tmp,sz);
+                str_a2c((unsigned char*)(uintptr_t)cpu.x[8]);
+            }
+            cpu.x[0]=cpu.x[8]; cpu.pc=strip_pac(cpu.x[30]); return;
+        }
+        long r=tl_host_call(fn,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],(long)cpu.x[5],NULL,0);
+        if(str_obj_ok(cpu.x[0])) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]);
+        if(conv_x1) str_a2c((unsigned char*)(uintptr_t)cpu.x[1]);
+        if(g_trace_imports) fprintf(stderr,"tl-run: pathcall %s -> %#lx\n",name,r);
+        cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
+    { /* sret-returning host functions: arm64 passes result ptr in x8, SysV in rdi.
+         Call with a host temp as hidden first arg, copy back to guest x8. */
+      static const struct { const char *n; int sz; } sret_tab[]={
+        {"_ZNSt3__19to_stringEj",24},{"_ZNSt3__19to_stringEi",24},{"_ZNSt3__19to_stringEl",24},
+        {"_ZNSt3__19to_stringEm",24},{"_ZNSt3__19to_stringEx",24},{"_ZNSt3__19to_stringEy",24},
+        {"_ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE6substrEmm",24},
+        {"_ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv",24},
+        {"_ZNKSt3__110error_code7messageEv",24},
+        {NULL,0}};
+      for(int i=0;sret_tab[i].n;i++) if(!strcmp(name,sret_tab[i].n)){
+        unsigned char tmp[512]; memset(tmp,0,sizeof(tmp));
+        int conv_this = strstr(name,"basic_stringIc")!=NULL && str_obj_ok(cpu.x[0]);
+        if(conv_this) str_c2a((unsigned char*)(uintptr_t)cpu.x[0]);
+        tl_host_call(fn,(long)(uintptr_t)tmp,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],NULL,0);
+        if(conv_this) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]);
+        if(cpu.x[8]!=0){
+          memcpy((void*)(uintptr_t)cpu.x[8],tmp,sret_tab[i].sz);
+          if(sret_tab[i].sz==24) str_a2c((unsigned char*)(uintptr_t)cpu.x[8]); /* host alternate -> guest classic */
+        }
+        if(g_trace_imports) fprintf(stderr,"tl-run: sret host call %s -> x8=%#llx\n",name,(unsigned long long)cpu.x[8]);
+        cpu.x[0]=cpu.x[8]; cpu.pc=strip_pac(cpu.x[30]); return;
+      }
+    }
+    if(strstr(name,"12basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE")){
+        const char *suf=strstr(name,"EEE")+3; /* after allocator<...> */
+        int is_ctor = (suf[0]=='C');
+        int is_dtor = (suf[0]=='D');
+        int conv_x1 = strstr(suf,"ERKS")!=NULL && cpu.x[1]!=cpu.x[0] && str_obj_ok(cpu.x[1]);
+        if(!is_ctor && str_obj_ok(cpu.x[0])){ str_sanity((unsigned char*)(uintptr_t)cpu.x[0],"pre-in",name); str_c2a((unsigned char*)(uintptr_t)cpu.x[0]); }
+        if(!is_ctor && conv_x1){ str_sanity((unsigned char*)(uintptr_t)cpu.x[1],"pre-x1",name); str_c2a((unsigned char*)(uintptr_t)cpu.x[1]); }
+        long r=tl_host_call(fn,(long)cpu.x[0],(long)cpu.x[1],(long)cpu.x[2],(long)cpu.x[3],(long)cpu.x[4],(long)cpu.x[5],NULL,0);
+        if(is_ctor){ if(str_obj_ok(cpu.x[0])) str_a2c((unsigned char*)(uintptr_t)cpu.x[0]); }
+        else if(!is_dtor){
+            if(str_obj_ok(cpu.x[0])){ str_a2c((unsigned char*)(uintptr_t)cpu.x[0]); str_sanity((unsigned char*)(uintptr_t)cpu.x[0],"post-in",name); }
+            if(conv_x1){ str_a2c((unsigned char*)(uintptr_t)cpu.x[1]); str_sanity((unsigned char*)(uintptr_t)cpu.x[1],"post-x1",name); }
+            /* at(): reference into SSO buffer sits at this+1 (alternate) vs this+0 (classic) */
+            if(!strncmp(suf,"2atEm",5) && (uint64_t)r>cpu.x[0] && (uint64_t)r<cpu.x[0]+24) r--;
+        }
+        if(g_trace_imports) fprintf(stderr,"tl-run: strcall %s -> %#lx\n",name,r);
+        cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     uint64_t a[6]; for(int i=0;i<6;i++) a[i]=cpu.x[i];
     uint64_t sbuf[16]={0}; uint64_t *sargs=NULL; long ns=0;
     int fixed=-1;

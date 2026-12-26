@@ -99,7 +99,9 @@ int run_interp(void){
             }
             return 126;
         }
-        if(g_max_steps && ++steps>g_max_steps){ fprintf(stderr,"tl-run: TL_MAX_STEPS exceeded at pc=%#llx\n",(unsigned long long)cpu.pc); return 124; }
+        steps++;
+        if(g_max_steps && steps>g_max_steps){ fprintf(stderr,"tl-run: TL_MAX_STEPS exceeded at pc=%#llx\n",(unsigned long long)cpu.pc); return 124; }
+        if((steps&0x7FFFFF)==0 && steps>0 && getenv("TL_TRACE_SPIN")){ fprintf(stderr,"spin steps=%llu pc=%#llx x0=%#llx x1=%#llx x8=%#llx x9=%#llx x10=%#llx x19=%#llx x20=%#llx x21=%#llx x24=%#llx x27=%#llx x30=%#llx\n",(unsigned long long)steps,(unsigned long long)cpu.pc,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.x[8],(unsigned long long)cpu.x[9],(unsigned long long)cpu.x[10],(unsigned long long)cpu.x[19],(unsigned long long)cpu.x[20],(unsigned long long)cpu.x[21],(unsigned long long)cpu.x[24],(unsigned long long)cpu.x[27],(unsigned long long)cpu.x[30]); fflush(stderr); }
         g_cur_pc=cpu.pc;
         uint32_t insn=(uint32_t)rd_mem(cpu.pc,4);
         if(g_trace) fprintf(stderr,"pc=%#llx insn=%08x x0=%#llx x1=%#llx x8=%#llx x9=%#llx x16=%#llx x30=%#llx sp=%#llx v0lo=%#llx v0hi=%#llx v1lo=%#llx v2lo=%#llx\n",(unsigned long long)cpu.pc,insn,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.x[8],(unsigned long long)cpu.x[9],(unsigned long long)cpu.x[16],(unsigned long long)cpu.x[30],(unsigned long long)cpu.sp,(unsigned long long)cpu.v[0][0],(unsigned long long)cpu.v[0][1],(unsigned long long)cpu.v[1][0],(unsigned long long)cpu.v[2][0]);
@@ -686,6 +688,20 @@ int run_interp(void){
             if(cmode==14 && !op){ for(int i=0;i<total;i++) r|= (unsigned __int128)(imm8&0xFF)<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
             if(cmode==14 && op){ /* MOVI .1d/.2d: imm8 zero-extended per 64-bit lane */
                 r|= (unsigned __int128)(uint8_t)imm8; if(Q) r|= (unsigned __int128)(uint8_t)imm8<<64; set_v128(rd,r); cpu.pc=next; continue; }
+            if(cmode==15 && ((insn>>10)&1)){
+                /* FMOV (vector, immediate): op0/b11=0 -> FP32 lanes, op1/b11=0 -> FP64 (.2d), op0/b11=1 -> FP16 lanes */
+                static const int Etab[8]={1,2,3,4,-3,-2,-1,0};
+                double v=ldexp(1.0+((imm8)&15)/16.0, Etab[(imm8>>4)&7]);
+                if((imm8>>7)&1) v=-v;
+                int b11=(insn>>11)&1;
+                if(op && !b11){ uint64_t bits; memcpy(&bits,&v,8); r=(unsigned __int128)bits|((unsigned __int128)bits<<64); set_v128(rd,r); cpu.pc=next; continue; }
+                if(!op && !b11){ float fv=(float)v; uint32_t bits; memcpy(&bits,&fv,4);
+                    for(int i=0;i<total/4;i++) r=set_elem(r,i,4,bits); set_v128(rd,r); cpu.pc=next; continue; }
+                if(!op && b11){ float fv=(float)v; uint32_t fb; memcpy(&fb,&fv,4);
+                    uint32_t sign=(fb>>16)&0x8000u; int e=((int)((fb>>23)&0xff))-127+15; uint32_t frac=(fb>>13)&0x3ffu;
+                    uint16_t hb=(uint16_t)(sign|((uint32_t)e<<10)|frac);
+                    for(int i=0;i<total/2;i++) r=set_elem(r,i,2,hb); set_v128(rd,r); cpu.pc=next; continue; }
+            }
             if(cmode==15 && op){ for(int i=0;i<total;i++) r|= (unsigned __int128)(uint8_t)~imm8<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
             { int lane=0, sh=0;
               if(cmode==0){lane=4;sh=0;} else if(cmode==2){lane=4;sh=8;} else if(cmode==4){lane=4;sh=16;} else if(cmode==6){lane=4;sh=24;}
@@ -764,10 +780,17 @@ int run_interp(void){
             int is_unsigned=((insn>>24)&0x3F)==0x3D;
             int rn=(insn>>5)&31, rt=insn&31;
             uint64_t base=get_reg(rn,1,1); uint64_t addr; int64_t off=0; int mode=(insn>>10)&3;
-            if(((insn>>21)&1)) goto undef; /* register-offset SIMD deferred */
-            if(is_unsigned){ uint32_t imm12=(insn>>10)&0xFFF; int bytes=(size==0&&(opc>>1)==1)?16:(1<<size); addr=base+(((uint64_t)imm12)<<(bytes==16?4:size)); }
-            else { off=sext((insn>>12)&0x1FF,9); addr= (mode==1)? base : base+off; }
             int bytes=(size==0&&(opc>>1)==1)?16:(1<<size);
+            if(is_unsigned){ uint32_t imm12=(insn>>10)&0xFFF; addr=base+(((uint64_t)imm12)<<(bytes==16?4:size)); }
+            else if((insn>>21)&1){ /* register-offset form */
+                if(((insn>>10)&3)!=2) goto undef;
+                int rm=(insn>>16)&31, opt=(insn>>13)&7, S=(insn>>12)&1;
+                uint64_t rv= rm==31?0:cpu.x[rm];
+                switch(opt){ case 2: rv=(uint32_t)rv; break; case 3: break; case 6: rv=(uint64_t)(int64_t)(int32_t)rv; break; case 7: break; default: goto undef; }
+                int sh=0; if(S) sh= bytes==16?4:bytes==8?3:bytes==4?2:bytes==2?1:0;
+                addr=base+(rv<<sh);
+            }
+            else { off=sext((insn>>12)&0x1FF,9); addr= (mode==1)? base : base+off; }
             int is_load=(opc&1)!=0;
             if(is_load){
                 unsigned __int128 v=0; unsigned char buf[16]={0};
