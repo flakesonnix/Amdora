@@ -555,26 +555,26 @@ static void dl_read_guest_str(uint64_t sp,char *buf,size_t bufsz){
     buf[bufsz-1]=0;
 }
 void host_call_dispatch(const char*name,void*fn){
-    if(!strcmp(name,"NSGetExecutablePath")){
+    if(!strcmp(name,"NSGetExecutablePath")||!strcmp(name,"_NSGetExecutablePath")){
         char *buf=(char*)(uintptr_t)cpu.x[0]; uint32_t *szp=(uint32_t*)(uintptr_t)cpu.x[1];
         size_t need=g_guest_exec_path?strlen(g_guest_exec_path)+1:0;
         if(!buf||!szp||*szp<need){ if(szp)*szp=(uint32_t)need; cpu.x[0]=(uint64_t)-1; }
         else { memcpy(buf,g_guest_exec_path,need); *szp=(uint32_t)need; cpu.x[0]=0; }
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
-    if(!strcmp(name,"dyld_get_image_name")){
+    if(!strcmp(name,"dyld_get_image_name")||!strcmp(name,"_dyld_get_image_name")){
         cpu.x[0]= (cpu.x[0]==0 && g_guest_exec_path)? (uint64_t)(uintptr_t)g_guest_exec_path : 0;
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
-    if(!strcmp(name,"dyld_get_image_header")){
+    if(!strcmp(name,"dyld_get_image_header")||!strcmp(name,"_dyld_get_image_header")){
         cpu.x[0]= (cpu.x[0]==0)? g_guest_image_actual : 0;
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
-    if(!strcmp(name,"dyld_get_image_vmaddr_slide")){
+    if(!strcmp(name,"dyld_get_image_vmaddr_slide")||!strcmp(name,"_dyld_get_image_vmaddr_slide")){
         cpu.x[0]= (cpu.x[0]==0)? g_slide : 0;
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
-    if(!strcmp(name,"dyld_image_count")){
+    if(!strcmp(name,"dyld_image_count")||!strcmp(name,"_dyld_image_count")){
         cpu.x[0]=(uint64_t)(1+g_dep_images_count);
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
