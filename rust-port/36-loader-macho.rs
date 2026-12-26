@@ -299,81 +299,119 @@ pub struct ThreadCommand {
 // Segment/section entries point into `g_file`'s buffer; string entries
 // are libc `strdup` allocations. C has no locking around these.
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_file: *mut u8 = ptr::null_mut();
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_filesize: usize = 0;
 /// Offset of the selected Mach-O header within `g_file`.
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_slice_off: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_hdr: *const MachHeader64 = ptr::null();
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_segs: [*mut SegmentCommand64; 64] = [ptr::null_mut(); 64];
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nsegs: i32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_entry_pref: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_image_pref_base: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_slide: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_image_actual: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_routines_init_pref: u64 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_chained_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_chained_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_bind_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_bind_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_weak_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_weak_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_lazy_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_lazy_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_rebase_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_rebase_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_symoff: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nsyms: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_stroff: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_strsize: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_indirect_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nindirect: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_sections: [*mut Section64; 1024] = [ptr::null_mut(); 1024];
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nsections: i32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_exports_off: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_exports_size: u32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_rpaths: [*mut c_char; 16] = [ptr::null_mut(); 16];
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nrpaths: i32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_dep_inits: [u64; 512] = [0; 512];
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_ndep_inits: i32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_libs: [*mut c_char; 32] = [ptr::null_mut(); 32];
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_nlibs: i32 = 0;
 #[allow(non_upper_case_globals)]
+#[no_mangle]
 pub static mut g_libhandles: [*mut c_void; 32] = [ptr::null_mut(); 32];
 
 extern "C" {

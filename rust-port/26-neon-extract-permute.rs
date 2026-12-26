@@ -94,10 +94,6 @@ pub struct Cpu {
 const _: () = assert!(core::mem::size_of::<Cpu>() == 784);
 
 unsafe extern "C" {
-    /// tl.h: `extern _Thread_local Cpu cpu;` -- declared here so the
-    /// eventual single-crate assembly can bind to the C instance.
-    /// Unused by this slice's explicit-`&mut Cpu` entry points; see TODOs.
-    pub static mut cpu: Cpu;
 }
 
 // ---------------------------------------------------------------------------

@@ -255,9 +255,9 @@ thread_local! {
     /// `g_fault_jb` (`memory.c:11`).
     pub static FAULT_JB: UnsafeCell<SigJmpBuf> = UnsafeCell::new(SigJmpBuf::new());
     /// `g_fault_armed` (`memory.c:11`, `volatile sig_atomic_t`; C int here).
-    pub static FAULT_ARMED: Cell<c_int> = Cell::new(0);
+    pub static FAULT_ARMED: crate::glue::VolCell<c_int> = crate::glue::VolCell::new(0);
     /// `g_fault_addr` (`memory.c:13`).
-    pub static FAULT_ADDR: Cell<u64> = Cell::new(0);
+    pub static FAULT_ADDR: crate::glue::VolCell<u64> = crate::glue::VolCell::new(0);
     /// `g_cur_pc` (`memory.c:151`, set per-insn at `interp.c:105`).
     pub static CUR_PC: Cell<u64> = Cell::new(0);
 }

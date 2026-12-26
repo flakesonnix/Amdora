@@ -175,14 +175,14 @@ thread_local! {
     static FAULT_JB: UnsafeCell<SigJmpBuf> = UnsafeCell::new(SigJmpBuf::zeroed());
     /// Mirrors C `g_fault_armed` (`memory.c:11`, `tl.h:41`):
     /// `volatile sig_atomic_t`, modelled as `Cell<c_int>`.
-    static FAULT_ARMED: Cell<c_int> = Cell::new(0);
+    static FAULT_ARMED: crate::glue::VolCell<c_int> = crate::glue::VolCell::new(0);
 }
 
 /// Raw pointer to this thread's CPU (the C `cpu` global). The caller
 /// owns the borrow discipline, exactly as C code does with the plain
 /// thread-local: valid for the current thread until it exits.
 pub fn cpu_ptr() -> *mut Cpu {
-    CPU.with(|c| c.get())
+    crate::glue::cpu_ptr().cast::<Cpu>()
 }
 
 /// `g_trace_imports` (`tl.h:38`, owned by memory.c): when set, the
@@ -210,7 +210,7 @@ impl SigJmpBuf {
 }
 
 fn fault_jb_ptr() -> *mut SigJmpBuf {
-    FAULT_JB.with(|b| b.get())
+    crate::s52::FAULT_JB.with(|b| b.get()).cast::<SigJmpBuf>()
 }
 
 extern "C" {
@@ -321,12 +321,12 @@ pub fn guest_stack_slot(sp: u64, idx: u64) -> u64 {
     if jumped != 0 {
         return 0; // C: return without disarming (see doc comment)
     }
-    FAULT_ARMED.with(|f| f.set(1));
+    crate::s52::FAULT_ARMED.with(|f| f.set(true));
     // SAFETY: the range is inside registered guest regions per the
     // check above; `v` is a live local. As in C, the raw guest
     // address is handed to memcpy.
     unsafe { ptr::copy_nonoverlapping(addr as *const u8, std::ptr::addr_of_mut!(v).cast::<u8>(), 8) };
-    FAULT_ARMED.with(|f| f.set(0));
+    crate::s52::FAULT_ARMED.with(|f| f.set(false));
     v
 }
 
@@ -916,23 +916,11 @@ pub fn sret_table_lookup(name: &str) -> Option<usize> {
 /// call result and leaves `x0` untouched; after uses the block at
 /// `x2` and sets `x0 = 0`. Non-guest-block arguments fall through.
 pub fn try_gcd_blocks(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    let bn = strip_one_leading_underscore(name);
-    if matches!(
-        bn,
-        "_Block_copy"
-            | "Block_copy"
-            | "_Block_release"
-            | "Block_release"
-            | "dispatch_async"
-            | "dispatch_sync"
-            | "dispatch_once"
-            | "dispatch_after"
-    ) {
-        // TODO: specialized body (see doc comment). Must return
-        // true only on the C handed paths; otherwise fall through.
-    }
-    false
+    let _ = func;
+    let mut host = crate::s76::RealGcdBlockHost;
+    let cpu_cast: &mut crate::s76::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s76::Cpu) };
+    crate::s76::try_gcd_block_intercept(&mut host, cpu_cast, name).is_handled()
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -941,11 +929,10 @@ pub fn try_gcd_blocks(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// guest buffer at `x0` when `*x1` (u32) fits `need`, else report
 /// `need` through `x1` and return `-1`; either way handled.
 pub fn try_ns_get_executable_path(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "NSGetExecutablePath" | "_NSGetExecutablePath") {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -953,11 +940,10 @@ pub fn try_ns_get_executable_path(cpu: &mut Cpu, name: &str, func: *mut c_void) 
 /// `_dyld_get_image_name`. Body: `x0 = (x0 == 0 && exec path) ?
 /// exec path : 0`; always handled.
 pub fn try_dyld_get_image_name(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "dyld_get_image_name" | "_dyld_get_image_name") {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -965,11 +951,10 @@ pub fn try_dyld_get_image_name(cpu: &mut Cpu, name: &str, func: *mut c_void) -> 
 /// `_dyld_get_image_header`. Body: `x0 = (x0 == 0) ?
 /// g_guest_image_actual : 0`; always handled.
 pub fn try_dyld_get_image_header(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "dyld_get_image_header" | "_dyld_get_image_header") {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -977,14 +962,10 @@ pub fn try_dyld_get_image_header(cpu: &mut Cpu, name: &str, func: *mut c_void) -
 /// `_dyld_get_image_vmaddr_slide`. Body: `x0 = (x0 == 0) ? g_slide
 /// : 0`; always handled.
 pub fn try_dyld_get_image_vmaddr_slide(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "dyld_get_image_vmaddr_slide" | "_dyld_get_image_vmaddr_slide"
-    ) {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -992,11 +973,10 @@ pub fn try_dyld_get_image_vmaddr_slide(cpu: &mut Cpu, name: &str, func: *mut c_v
 /// `_dyld_image_count`. Body: `x0 = 1 + g_dep_images_count`;
 /// always handled.
 pub fn try_dyld_image_count(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "dyld_image_count" | "_dyld_image_count") {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -1005,11 +985,10 @@ pub fn try_dyld_image_count(cpu: &mut Cpu, name: &str, func: *mut c_void) -> boo
 /// exists, writing it to the `x1`/`x2` buffer and returning its
 /// length or `-1`; otherwise falls through to the generic call.
 pub fn try_proc_pidpath(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if name == "proc_pidpath" {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    crate::s73::try_execpath_dyld_current(&cname)
+
 }
 
 /// TODO(other slice — dyld/executable path): port
@@ -1020,11 +999,13 @@ pub fn try_proc_pidpath(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// null-buffer size query and the ENOMEM short-buffer path;
 /// unrecognized names fall through to the generic host call.
 pub fn try_sysctlbyname(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if name == "sysctlbyname" {
-        // TODO: specialized body (see doc comment).
+    let _ = func;
+    if strip_one_leading_underscore(name) != "sysctlbyname" {
+        return false;
     }
-    false
+    let cpu_cast: &mut crate::s67::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s67::Cpu) };
+    crate::s67::try_handle_sysctlbyname(cpu_cast)
+
 }
 
 /// TODO(other slice — TLS): port `hostcall.c:1729-1739`. Guards:
@@ -1033,19 +1014,20 @@ pub fn try_sysctlbyname(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// `__cxa_thread_atexit`/`_cxa_thread_atexit` (append `{x0, x1}` to
 /// the thread-local destructor list). Both always handled.
 pub fn try_tlv_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "_tlv_bootstrap"
-            | "tlv_bootstrap"
-            | "__tlv_atexit"
-            | "_tlv_atexit"
-            | "__cxa_thread_atexit"
-            | "_cxa_thread_atexit"
-    ) {
-        // TODO: specialized body (see doc comment). Always handled.
+    let _ = func;
+    if name == "_tlv_bootstrap" || name == "tlv_bootstrap" {
+        cpu.x[0] = crate::s70::handle_tlv_bootstrap_arg(cpu.x[0]);
+        finish(cpu);
+        return true;
+    }
+    if matches!(name, "__tlv_atexit" | "_tlv_atexit" | "__cxa_thread_atexit" | "_cxa_thread_atexit") {
+        crate::s70::handle_tlv_atexit_arg(cpu.x[0], cpu.x[1]);
+        cpu.x[0] = 0;
+        finish(cpu);
+        return true;
     }
     false
+
 }
 
 /// TODO(other slice — once): port `hostcall.c:1740-1775`. Guards:
@@ -1055,11 +1037,12 @@ pub fn try_tlv_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// A guest control word already reading 2 counts as done. Both
 /// always handled and never write guest control memory.
 pub fn try_once_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "__call_once" | "pthread_once") {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let _ = func;
+    let bare = strip_one_leading_underscore(name);
+    let cname = std::ffi::CString::new(bare).unwrap_or_default();
+    let cpu_cast: &mut crate::s69::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s69::Cpu) };
+    crate::s69::try_handle_once_intercept(cpu_cast, &cname)
+
 }
 
 /// TODO(other slice — sort/search): port `hostcall.c:1776-1791`.
@@ -1083,14 +1066,10 @@ pub fn try_qsort_bsearch(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// `remove_region_range` on success), `pthread_jit_write_protect_np`
 /// (returns 1). All always handled.
 pub fn try_mmap_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "mmap" | "mprotect" | "munmap" | "pthread_jit_write_protect_np"
-    ) {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let bare = strip_one_leading_underscore(name);
+    let cpu_cast: &mut crate::s74::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s74::Cpu) };
+    crate::s74::try_handle_mmap_family(bare, cpu_cast, func)
+
 }
 
 /// TODO(other slice — exit family): port `hostcall.c:1826-1835`.
@@ -1100,14 +1079,11 @@ pub fn try_mmap_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// returns). The diverging spellings must not fall through once
 /// implemented.
 pub fn try_exit_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "atexit" | "__cxa_atexit" | "__cxa_finalize" | "exit" | "_exit" | "_Exit"
-    ) {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let bare = strip_one_leading_underscore(name);
+    let cpu_cast: &mut crate::s71::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s71::Cpu) };
+    crate::s71::try_handle_atexit_intercepts(bare, cpu_cast)
+
 }
 
 /// TODO(other slice — ObjC messaging): port `hostcall.c:1836-1838`
@@ -1116,17 +1092,14 @@ pub fn try_exit_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// `objc_msgSendSuper`, `objc_msgSendSuper_stret`. Handled only
 /// when `try_msgsend(name, fn)` succeeds; otherwise falls through.
 pub fn try_objc_msgsend_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "objc_msgSend"
-            | "objc_msgSend_stret"
-            | "objc_msgSendSuper"
-            | "objc_msgSendSuper_stret"
-    ) {
-        // TODO: specialized body (see doc comment).
+    let bare = strip_one_leading_underscore(name);
+    if !matches!(bare, "objc_msgSend" | "objc_msgSend_stret" | "objc_msgSendSuper" | "objc_msgSendSuper_stret") {
+        return false;
     }
-    false
+    let cpu_cast: &mut crate::s80::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s80::Cpu) };
+    let hooks = crate::s80::MsgSendHostHooks::without_proxies(trace_imports());
+    crate::s80::try_msgsend_host(cpu_cast, bare.as_bytes(), func, std::ptr::null_mut(), &hooks)
+
 }
 
 /// TODO(other slice — pthread family): port `hostcall.c:1839-1878`.
@@ -1135,19 +1108,12 @@ pub fn try_objc_msgsend_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> 
 /// `pthread_self`, `pthread_equal`, `pthread_exit` (exits the host
 /// thread — never returns normally). All handled when matched.
 pub fn try_pthread_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(
-        name,
-        "pthread_create"
-            | "pthread_join"
-            | "pthread_detach"
-            | "pthread_self"
-            | "pthread_equal"
-            | "pthread_exit"
-    ) {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let bare = strip_one_leading_underscore(name);
+    let cname = std::ffi::CString::new(bare).unwrap_or_default();
+    let cpu_cast: &mut crate::s68::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s68::Cpu) };
+    crate::s68::try_handle_pthread(cpu_cast, &cname)
+
 }
 
 /// TODO(other slice — readdir translation): port
@@ -1172,12 +1138,10 @@ pub fn try_readdir(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// stores `x2` at offset `x5` (`objc_setProperty`) or `x3`
 /// (suffixed variants). Otherwise falls through.
 pub fn try_objc_property_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    let pn = strip_one_leading_underscore(name);
-    if pn.starts_with("objc_setProperty") || pn.starts_with("objc_getProperty") {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let cpu_cast: &mut crate::s89::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s89::Cpu) };
+    crate::s89::try_handle_objc_property_current(cpu_cast, name)
+
 }
 
 /// TODO(other slice — ObjC retain/release/weak): port
@@ -1197,44 +1161,10 @@ pub fn try_objc_retain_release_weak_family(
     name: &str,
     func: *mut c_void,
 ) -> bool {
-    let _ = (cpu, func);
-    let matched = matches!(
-        name,
-        "objc_retain"
-            | "_objc_retain"
-            | "objc_autorelease"
-            | "_objc_autorelease"
-            | "objc_claimAutoreleasedReturnValue"
-            | "_objc_claimAutoreleasedReturnValue"
-            | "objc_retainAutoreleaseReturnValue"
-            | "_objc_retainAutoreleaseReturnValue"
-            | "objc_retainAutoreleasedReturnValue"
-            | "_objc_retainAutoreleasedReturnValue"
-            | "objc_autoreleaseReturnValue"
-            | "_objc_autoreleaseReturnValue"
-            | "objc_release"
-            | "_objc_release"
-            | "objc_storeStrong"
-            | "_objc_storeStrong"
-            | "objc_initWeak"
-            | "_objc_initWeak"
-            | "objc_storeWeak"
-            | "_objc_storeWeak"
-            | "objc_loadWeak"
-            | "_objc_loadWeak"
-            | "objc_loadWeakRetained"
-            | "_objc_loadWeakRetained"
-            | "objc_destroyWeak"
-            | "_objc_destroyWeak"
-            | "objc_copyWeak"
-            | "_objc_copyWeak"
-            | "objc_moveWeak"
-            | "_objc_moveWeak"
-    );
-    if matched {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let cpu_cast: &mut crate::s89::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s89::Cpu) };
+    crate::s89::try_handle_objc_retain_weak_current(cpu_cast, name)
+
 }
 
 /// TODO(other slice — ObjC allocation/class lookup): port
@@ -1274,11 +1204,12 @@ pub fn try_objc_alloc_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bo
 /// guest error buffer), `dlsym` (always handled: guest image,
 /// main-image guest symbols, or `resolve_symbol`).
 pub fn try_dl_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if matches!(name, "dlopen" | "dlclose" | "dlerror" | "dlsym") {
-        // TODO: specialized body (see doc comment).
-    }
-    false
+    let _ = func;
+    let bare = strip_one_leading_underscore(name);
+    let cname = std::ffi::CString::new(bare).unwrap_or_default();
+    let cpu_cast: &mut crate::s72::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s72::Cpu) };
+    crate::s72::try_dl_intercept(cpu_cast, &cname)
+
 }
 
 /// TODO(other slice — filesystem path wrapper): port
@@ -1292,11 +1223,9 @@ pub fn try_dl_family(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// bytes, converted at `x8`), and the plain call. Always handled
 /// when matched. This block precedes the sret table in C.
 pub fn try_filesystem_path_block(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if is_filesystem_path_name(name) {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let cpu_cast: &mut crate::s66::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s66::Cpu) };
+    crate::s66::try_handle_fs_path_call(cpu_cast, name, func)
+
 }
 
 /// TODO(other slice — sret table): port `hostcall.c:2133-2155` with
@@ -1307,11 +1236,10 @@ pub fn try_filesystem_path_block(cpu: &mut Cpu, name: &str, func: *mut c_void) -
 /// guest `x8` sret pointer (alternate->classic when `sz == 24`),
 /// `x0 = x8`. Always handled on a hit.
 pub fn try_sret_table(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if sret_table_lookup(name).is_some() {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    let cpu_cast: &mut crate::s65::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s65::Cpu) };
+    crate::s65::try_sret_host_call(cpu_cast, &cname, func)
+
 }
 
 /// TODO(other slice — basic_string member wrapper): port
@@ -1324,11 +1252,10 @@ pub fn try_sret_table(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
 /// back; `at(` reference results shift by one byte). Always
 /// handled when matched.
 pub fn try_basic_string_member_wrapper(cpu: &mut Cpu, name: &str, func: *mut c_void) -> bool {
-    let _ = (cpu, func);
-    if is_basic_string_member_name(name) {
-        // TODO: specialized body (see doc comment). Always handled.
-    }
-    false
+    let cname = std::ffi::CString::new(name).unwrap_or_default();
+    let cpu_cast: &mut crate::s65::Cpu = unsafe { &mut *(cpu as *mut Cpu as *mut crate::s65::Cpu) };
+    crate::s65::try_basic_string_host_call(cpu_cast, &cname, func)
+
 }
 
 // ---------------------------------------------------------------------------

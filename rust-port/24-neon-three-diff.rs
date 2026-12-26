@@ -48,12 +48,11 @@ pub struct Cpu {
 }
 
 extern "C" {
-    /// `_Thread_local Cpu cpu;` (`src/interp.c:4`).
-    ///
-    /// TODO(merge): the C symbol is thread-local. Mark this declaration
-    /// `#[thread_local]` if the toolchain allows it when the slices are
-    /// linked into one binary, so access stays per-thread as in C.
-    static mut cpu: Cpu;
+}
+
+/// Integration: the canonical glue CPU (C `_Thread_local cpu`).
+fn cpu_ptr() -> *mut Cpu {
+    crate::glue::cpu_ptr().cast::<Cpu>()
 }
 
 /// Sign-extend the low `bits` bits of `v`, mirroring `sext` in `src/tl.h:35`.
@@ -110,7 +109,7 @@ pub fn set_elem(v: u128, idx: usize, esz: usize, val: u64) -> u128 {
 /// tl targets, without depending on host byte order.
 pub fn get_v128(reg: usize) -> u128 {
     assert!(reg < 32, "NEON register index out of range");
-    let words = unsafe { (*addr_of!(cpu)).v[reg] };
+    let words = unsafe { (*cpu_ptr()).v[reg] };
     ((words[1] as u128) << 64) | (words[0] as u128)
 }
 
@@ -118,7 +117,7 @@ pub fn get_v128(reg: usize) -> u128 {
 pub fn set_v128(reg: usize, val: u128) {
     assert!(reg < 32, "NEON register index out of range");
     unsafe {
-        (*addr_of_mut!(cpu)).v[reg] = [val as u64, (val >> 64) as u64];
+        (*cpu_ptr()).v[reg] = [val as u64, (val >> 64) as u64];
     }
 }
 
@@ -295,7 +294,7 @@ pub fn step_three_diff_long(insn: u32, next_pc: u64) -> StepOutcome {
         Some(r) => {
             set_v128(rd, r);
             unsafe {
-                (*addr_of_mut!(cpu)).pc = next_pc;
+                (*cpu_ptr()).pc = next_pc;
             }
             StepOutcome::Executed
         }

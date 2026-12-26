@@ -541,10 +541,17 @@ where
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`tl.h:62`); unified with it
-    /// at integration (see TODOs).
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 /// [`try_objc_intercepts`] against this thread's mirrored CPU and
 /// the C helpers, for the `host_call_dispatch` call site.

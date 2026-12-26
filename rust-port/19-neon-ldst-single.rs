@@ -148,7 +148,7 @@ extern "C" {
     fn exit(status: c_int) -> !;
 
     /// C `stderr` stream, for the fault message.
-    static mut stderr: *mut CFile;
+    static mut __stderrp: *mut CFile;
     /// `_Thread_local sigjmp_buf` (src/tl.h:40, src/memory.c:11).
     static mut g_fault_jb: SigJmpBuf;
     /// `_Thread_local volatile sig_atomic_t` (src/tl.h:41, memory.c:11);
@@ -176,7 +176,7 @@ unsafe fn fault_exit(format: &[u8]) -> ! {
     unsafe {
         let fault_addr = std::ptr::addr_of!(g_fault_addr).read_volatile();
         let cur_pc = std::ptr::addr_of!(g_cur_pc).read_volatile();
-        let stream = std::ptr::addr_of!(stderr).read();
+        let stream = std::ptr::addr_of!(__stderrp).read();
         // `%#llx` arguments are `unsigned long long` == `u64` here.
         let _ = fprintf(stream, format.as_ptr().cast::<c_char>(), fault_addr, cur_pc);
         exit(139)

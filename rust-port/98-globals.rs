@@ -1403,11 +1403,11 @@ thread_local! {
     /// Cell<bool>: written by interrupted code, read by the handler;
     /// no allocation/lock on either side (sig_atomic_t parity, and
     /// the reason it must not be a RefCell/Mutex).
-    pub static FAULT_ARMED: Cell<bool> = Cell::new(false);
+    pub static FAULT_ARMED: crate::glue::VolCell<bool> = crate::glue::VolCell::new(false);
 
     /// `g_fault_addr` (memory.c:13): si_addr recorded by the handler
     /// before longjmp; read by the fault-reporting slow paths.
-    pub static FAULT_ADDR: Cell<u64> = Cell::new(0);
+    pub static FAULT_ADDR: crate::glue::VolCell<u64> = crate::glue::VolCell::new(0);
 
     /// `g_cur_pc` (memory.c:151): current pc for fault diagnostics,
     /// written every interpreter step (interp.c:105).

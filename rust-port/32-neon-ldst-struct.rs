@@ -126,7 +126,7 @@ extern "C" {
     fn exit(status: c_int) -> !;
 
     /// C `stderr` stream, for the fault message.
-    static mut stderr: *mut CFile;
+    static mut __stderrp: *mut CFile;
     /// `_Thread_local sigjmp_buf` (`src/tl.h:40`, `src/memory.c:11`).
     static mut g_fault_jb: SigJmpBuf;
     /// `_Thread_local volatile sig_atomic_t` (`src/tl.h:41`,
@@ -155,7 +155,7 @@ unsafe fn fault_exit(format: &[u8]) -> ! {
     unsafe {
         let fault_addr = std::ptr::addr_of!(g_fault_addr).read_volatile();
         let cur_pc = std::ptr::addr_of!(g_cur_pc).read_volatile();
-        let stream = std::ptr::addr_of!(stderr).read();
+        let stream = std::ptr::addr_of!(__stderrp).read();
         // `%#llx` arguments are `unsigned long long` == `u64` here.
         let _ = fprintf(stream, format.as_ptr().cast::<c_char>(), fault_addr, cur_pc);
         exit(139)
@@ -183,10 +183,17 @@ pub struct Cpu {
 }
 
 thread_local! {
-    /// Thread-local CPU, mirroring C `_Thread_local Cpu cpu`
-    /// (`src/interp.c:4`).
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::default());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 /// Port of `get_reg(r, sf, use_sp)` (`src/interp.c:5`).
 /// Register 31 reads as `sp` when `use_sp`, otherwise as XZR (0);

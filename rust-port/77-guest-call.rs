@@ -623,15 +623,15 @@ pub fn guest_call_imp(
 /// shim: the `CPU` borrow is held across the interpreter call (only
 /// safe until CPU storage is unified — see TODOs).
 pub fn run_guest_fn2_current(guest_fn: u64, a0: u64, a1: u64) -> i64 {
-    CPU.with(|cpu| {
-        GUEST_CALL_STATE.with(|state| {
-            let mut run = |_: &mut Cpu| -> c_int {
-                // SAFETY: the C interpreter reads/writes the C TLS
-                // `cpu`; unified storage is an integration TODO.
-                unsafe { run_interp() }
-            };
-            run_guest_fn2(&mut cpu.borrow_mut(), state, guest_fn, a0, a1, &mut run)
-        })
+    // Integration: operate on the canonical glue CPU directly (the
+    // guest run re-enters the interpreter on the same storage).
+    let cpu = unsafe { &mut *crate::glue::cpu_ptr().cast::<Cpu>() };
+    GUEST_CALL_STATE.with(|state| {
+        let mut run = |_: &mut Cpu| -> c_int {
+            // SAFETY: glue `run_interp` runs on the canonical CPU.
+            unsafe { run_interp() }
+        };
+        run_guest_fn2(cpu, state, guest_fn, a0, a1, &mut run)
     })
 }
 
@@ -645,14 +645,14 @@ pub fn guest_call_imp_regs_current(
     stackbytes: Option<&[u8]>,
     x8: u64,
 ) -> c_int {
-    CPU.with(|cpu| {
-        GUEST_CALL_STATE.with(|state| {
-            let mut run = |_: &mut Cpu| -> c_int {
-                // SAFETY: as in `run_guest_fn2_current`.
-                unsafe { run_interp() }
-            };
-            guest_call_imp_regs(
-                &mut cpu.borrow_mut(),
+    let cpu = unsafe { &mut *crate::glue::cpu_ptr().cast::<Cpu>() };
+    GUEST_CALL_STATE.with(|state| {
+        let mut run = |_: &mut Cpu| -> c_int {
+            // SAFETY: as in `run_guest_fn2_current`.
+            unsafe { run_interp() }
+        };
+        guest_call_imp_regs(
+            cpu,
                 state,
                 imp,
                 recv,
@@ -662,21 +662,19 @@ pub fn guest_call_imp_regs_current(
                 x8,
                 &mut run,
             )
-        })
     })
 }
 
 /// [`guest_call_imp`] against the thread-local mirrors; see
 /// [`run_guest_fn2_current`] for the seam and re-entrancy caveat.
 pub fn guest_call_imp_current(imp: u64, recv: u64) -> c_int {
-    CPU.with(|cpu| {
-        GUEST_CALL_STATE.with(|state| {
-            let mut run = |_: &mut Cpu| -> c_int {
-                // SAFETY: as in `run_guest_fn2_current`.
-                unsafe { run_interp() }
-            };
-            guest_call_imp(&mut cpu.borrow_mut(), state, imp, recv, &mut run)
-        })
+    let cpu = unsafe { &mut *crate::glue::cpu_ptr().cast::<Cpu>() };
+    GUEST_CALL_STATE.with(|state| {
+        let mut run = |_: &mut Cpu| -> c_int {
+            // SAFETY: as in `run_guest_fn2_current`.
+            unsafe { run_interp() }
+        };
+        guest_call_imp(cpu, state, imp, recv, &mut run)
     })
 }
 

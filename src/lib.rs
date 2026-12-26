@@ -296,3 +296,6 @@ pub mod s98;
 
 #[path = "../rust-port/99-ffi-decls.rs"]
 pub mod s99;
+
+#[path = "glue.rs"]
+pub mod glue;

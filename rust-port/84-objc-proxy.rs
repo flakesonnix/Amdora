@@ -623,7 +623,7 @@ thread_local! {
     /// Mirrors `g_fault_jb` (`memory.c:11`). TODO 3.
     static FAULT_JB: UnsafeCell<SigJmpBuf> = UnsafeCell::new(SigJmpBuf::zeroed());
     /// Mirrors `g_fault_armed` (`memory.c:11`). TODO 3.
-    static FAULT_ARMED: Cell<bool> = Cell::new(false);
+    static FAULT_ARMED: crate::glue::VolCell<bool> = crate::glue::VolCell::new(false);
 }
 
 /// Port of `guest_safe_rd64` (`hostcall.c:742-746`): returns the

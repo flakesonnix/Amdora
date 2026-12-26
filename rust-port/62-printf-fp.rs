@@ -193,9 +193,17 @@ impl Cpu {
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`interp.c:4`).
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 // ---------------------------------------------------------------------------
 // C interop declarations (std only, no crates)
@@ -220,7 +228,7 @@ thread_local! {
     /// Mirrors `_Thread_local volatile sig_atomic_t g_fault_armed`
     /// (`memory.c:11`). See the TODOs: the C fault handler reads the C
     /// original, not this mirror, until integration unifies them.
-    static FAULT_ARMED: Cell<bool> = Cell::new(false);
+    static FAULT_ARMED: crate::glue::VolCell<bool> = crate::glue::VolCell::new(false);
 }
 
 extern "C" {
@@ -388,7 +396,7 @@ where
 /// reads the copy destination, so values are safe across the longjmp.
 fn guest_stack_slot_read64_guarded(addr: u64) -> u64 {
     let mut value: u64 = 0;
-    let jb = FAULT_JB.with(|buf| buf.get());
+    let jb = crate::s52::FAULT_JB.with(|buf| buf.get()).cast::<SigJmpBuf>();
     // SAFETY: jb is this thread's jump-buffer mirror; sigsetjmp either
     // returns 0 here or via siglongjmp from the fault handler.
     let jumped = unsafe { sigsetjmp(jb, 1) };
@@ -396,7 +404,7 @@ fn guest_stack_slot_read64_guarded(addr: u64) -> u64 {
         // C quirk preserved: g_fault_armed is NOT cleared on this path.
         return 0;
     }
-    FAULT_ARMED.with(|armed| armed.set(true));
+    crate::s52::FAULT_ARMED.with(|armed| armed.set(true));
     // SAFETY: addr passed in_regions(addr, 8); value is a live u64.
     unsafe {
         ptr::copy_nonoverlapping(
@@ -405,7 +413,7 @@ fn guest_stack_slot_read64_guarded(addr: u64) -> u64 {
             GUEST_SLOT_SIZE as usize,
         );
     }
-    FAULT_ARMED.with(|armed| armed.set(false));
+    crate::s52::FAULT_ARMED.with(|armed| armed.set(false));
     value
 }
 

@@ -221,10 +221,10 @@ thread_local! {
     /// Mirrors `_Thread_local volatile sig_atomic_t g_fault_armed`
     /// (`memory.c:11`): 0 = disarmed, 1 = a guarded copy is in flight on
     /// this thread. `sig_atomic_t` is `int` on Darwin, hence `c_int`.
-    pub static G_FAULT_ARMED: Cell<c_int> = Cell::new(0);
+    pub static G_FAULT_ARMED: crate::glue::VolCell<c_int> = crate::glue::VolCell::new(0);
     /// Mirrors `_Thread_local uint64_t g_fault_addr` (`memory.c:13`):
     /// written only by the handler, read by the pads after the jump.
-    pub static G_FAULT_ADDR: Cell<u64> = Cell::new(0);
+    pub static G_FAULT_ADDR: crate::glue::VolCell<u64> = crate::glue::VolCell::new(0);
 }
 
 /// This thread's jump buffer (`g_fault_jb`), as the raw pointer libc wants.

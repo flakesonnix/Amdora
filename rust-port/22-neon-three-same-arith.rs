@@ -105,9 +105,17 @@ pub struct Cpu {
 }
 
 thread_local! {
-    /// Thread-local CPU, mirroring C `_Thread_local Cpu cpu`.
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::default());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 impl Cpu {
     /// Port of `get_v128(r)` (`interp.c:30`): lane 0 is the low bits.

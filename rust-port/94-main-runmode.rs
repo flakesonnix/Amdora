@@ -208,7 +208,6 @@ extern "C" {
 
     /// `_Thread_local Cpu cpu;` (`src/interp.c:4`). TODO(merge):
     /// mark `#[thread_local]` when slices link (see module TODO).
-    static mut cpu: Cpu;
 
     // Loader entry points (tl.h:118-128).
     fn load_file(path: *const c_char) -> bool;
@@ -593,7 +592,7 @@ pub extern "C" fn run_mode(
     // Entry state: memset(cpu, 0) then sp/pc/registers. The layout
     // offsets use the clamped copy count (module TODO); `x0` and
     // array slot 0 carry the original argc cast, as in C.
-    let cpu_ptr = addr_of_mut!(cpu);
+    let cpu_ptr = crate::glue::cpu_ptr().cast::<Cpu>();
     let n_args = guest_argc.max(0) as u64;
     unsafe {
         write_bytes(cpu_ptr, 0, 1);

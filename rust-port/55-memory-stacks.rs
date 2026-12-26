@@ -245,8 +245,6 @@ impl Cpu {
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`interp.c:4`).
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
     /// Mirrors `_Thread_local unsigned char *g_imp_stack = NULL`
     /// (`hostcall.c:464`): lazily `mmap`ed 8 MiB IMP scratch stack,
     /// never unmapped. Holds `MAP_FAILED` only transiently — the
@@ -261,6 +259,16 @@ thread_local! {
     /// `MAP_FAILED` — see the poison quirk in the header.
     static G_HANDLER_STACK: Cell<*mut u8> = Cell::new(ptr::null_mut());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 fn cpu_snapshot() -> Cpu {
     CPU.with(|cpu| *cpu.borrow())

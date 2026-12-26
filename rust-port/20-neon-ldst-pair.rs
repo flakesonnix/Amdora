@@ -208,9 +208,9 @@ thread_local! {
     /// Mirrors C `g_fault_jb` (memory.c:11).
     static FAULT_JB: UnsafeCell<SigJmpBuf> = UnsafeCell::new(SigJmpBuf::zeroed());
     /// Mirrors C `g_fault_armed` (memory.c:11).
-    static FAULT_ARMED: Cell<bool> = Cell::new(false);
+    static FAULT_ARMED: crate::glue::VolCell<bool> = crate::glue::VolCell::new(false);
     /// Mirrors C `g_fault_addr` (memory.c:13).
-    static FAULT_ADDR: Cell<u64> = Cell::new(0);
+    static FAULT_ADDR: crate::glue::VolCell<u64> = crate::glue::VolCell::new(0);
 }
 
 fn fault_jb() -> *mut SigJmpBuf {

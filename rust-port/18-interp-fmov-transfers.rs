@@ -71,11 +71,17 @@ pub struct Cpu {
 }
 
 thread_local! {
-    /// Thread-local CPU mirroring C `_Thread_local Cpu cpu`
-    /// (`src/tl.h:62`, defined in `interp.c:4`). Only used by the
-    /// `*_on_thread_cpu` wrapper; the core functions take `&mut Cpu`.
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::default());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 /// Outcome of trying one C decoder block, mirroring its control flow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -207,10 +207,10 @@ thread_local! {
     /// Mirrors C `g_fault_armed` (`memory.c:11`, `volatile sig_atomic_t`):
     /// set only around a guarded copy; only `fault_handler` reads it
     /// asynchronously.
-    pub static FAULT_ARMED: Cell<bool> = Cell::new(false);
+    pub static FAULT_ARMED: crate::glue::VolCell<bool> = crate::glue::VolCell::new(false);
     /// Mirrors C `g_fault_addr` (`memory.c:13`): `si_addr` of the last
     /// armed fault, written by the handler, read by the diagnostic.
-    pub static FAULT_ADDR: Cell<u64> = Cell::new(0);
+    pub static FAULT_ADDR: crate::glue::VolCell<u64> = crate::glue::VolCell::new(0);
     /// Mirrors C `g_cur_pc` (`memory.c:151`): current guest pc for the
     /// fault diagnostic, written by the interpreter before each fetch
     /// (`interp.c:105`).

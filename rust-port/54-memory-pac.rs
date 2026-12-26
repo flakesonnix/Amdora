@@ -134,12 +134,20 @@ impl Cpu {
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`interp.c:4`).
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
     /// Mirrors `_Thread_local unsigned char *tl_tcb_ptr = NULL`
     /// (`tl.h:63`, defined `hostcall.c:30`): lazily allocated, never freed.
     pub static TL_TCB_PTR: Cell<*mut u8> = Cell::new(ptr::null_mut());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 // ---------------------------------------------------------------------------
 // PAC stripping (memory.c:181, tl.h:56-58)

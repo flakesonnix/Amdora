@@ -68,9 +68,17 @@ pub struct Cpu {
 }
 
 thread_local! {
-    /// Thread-local CPU, mirroring C `_Thread_local Cpu cpu`.
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::default());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 const fn mask_sz(sf: bool) -> u64 {
     if sf { u64::MAX } else { 0xFFFF_FFFF }

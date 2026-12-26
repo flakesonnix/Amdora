@@ -54,6 +54,7 @@ use std::fmt::Write as _;
 /// Field order matters for one reason only: `x` is followed immediately by
 /// `sp`, mirroring the C struct so that the C's out-of-bounds `cpu.x[31]`
 /// reads (which alias `sp`) can be reproduced faithfully — see `direct_x`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cpu {
     pub x: [u64; 31],

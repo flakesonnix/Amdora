@@ -9,15 +9,15 @@ AM_CFLAGS = -O2 -g -Wall -Wextra -Wno-unused-parameter -arch x86_64 -isysroot $(
 all-local: cargo-build tl-run tl-info tl-list-imports
 
 cargo-build: FORCE
-	SDKROOT=$(SDK) $(CARGO) build --manifest-path $(srcdir)/Cargo.toml --target-dir $(abs_builddir)/target --target x86_64-apple-darwin --profile release
-	cp $(abs_builddir)/target/x86_64-apple-darwin/release/tl $(abs_builddir)/tl
+	SDKROOT="$(SDK)" $(CARGO) build --manifest-path "$(srcdir)/Cargo.toml" --target-dir "$(abs_builddir)/target" --target x86_64-apple-darwin --profile release
+	cp "$(abs_builddir)/target/x86_64-apple-darwin/release/tl" "$(abs_builddir)/tl"
 
 tl-run tl-info tl-list-imports: cargo-build
 	cp tl $@
 
 install-exec-hook:
-	$(INSTALL_PROGRAM) $(abs_builddir)/target/x86_64-apple-darwin/release/tl $(DESTDIR)$(bindir)/tl
-	for b in tl-run tl-info tl-list-imports; do cp $(DESTDIR)$(bindir)/tl $(DESTDIR)$(bindir)/$$b; done
+	$(INSTALL_PROGRAM) "$(abs_builddir)/target/x86_64-apple-darwin/release/tl" "$(DESTDIR)$(bindir)/tl"
+	for b in tl-run tl-info tl-list-imports; do cp "$(DESTDIR)$(bindir)/tl" "$(DESTDIR)$(bindir)/$$b"; done
 
 clean-local:
 	rm -f tl-run tl-info tl-list-imports

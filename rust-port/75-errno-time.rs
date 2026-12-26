@@ -229,10 +229,17 @@ impl Cpu {
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`interp.c:4`). Slice 09 defines the
-    /// same thread-local; integration keeps one.
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 // ---- svc_emulate (`interp.c:45-54`) ----------------------------------------
 

@@ -167,7 +167,6 @@ const MAP_ANON: c_int = 0x1000;
 extern "C" {
     /// `_Thread_local Cpu cpu` (`tl.h:62`, defined in interp.c).
     /// Accessed only on its owning thread (see TODO 6).
-    static mut cpu: Cpu;
     /// `int run_interp(void)` (`tl.h:64`).
     fn run_interp() -> c_int;
     /// `uint64_t strip_pac_impl(uint64_t)` (`tl.h:57`); the `tl.h:58`
@@ -528,7 +527,7 @@ pub extern "C" fn run_guest_fn2(func: u64, a0: u64, a1: u64) -> i64 {
     // C interpreter works on the global directly, as in C.
     unsafe {
         run_guest_fn2_with(
-            &mut *ptr::addr_of_mut!(cpu),
+            &mut *crate::glue::cpu_ptr().cast::<Cpu>(),
             func,
             a0,
             a1,

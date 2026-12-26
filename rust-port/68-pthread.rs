@@ -238,11 +238,17 @@ impl Cpu {
 }
 
 thread_local! {
-    /// Mirrors `_Thread_local Cpu cpu` (`tl.h:62`, defined in
-    /// `interp.c`). Borrowed only in short setup/capture scopes (see
-    /// `guest_thread_entry`); never held across `run_interp()`.
-    pub static CPU: RefCell<Cpu> = RefCell::new(Cpu::new());
 }
+
+/// Integration: `CPU` delegates to the canonical glue CPU storage
+/// (one Cpu per thread shared by all slices, as C's `_Thread_local cpu`).
+pub struct CpuLocalKey;
+impl CpuLocalKey {
+    pub fn with<R>(&self, f: impl FnOnce(&std::cell::RefCell<Cpu>) -> R) -> R {
+        crate::glue::with_cpu_refcell(f)
+    }
+}
+pub static CPU: CpuLocalKey = CpuLocalKey;
 
 /// Port of the `tl.h:58` inline: `strip_pac` forwards verbatim to
 /// `strip_pac_impl` (conditional 48-bit strip, slice 54).
