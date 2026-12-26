@@ -36,7 +36,14 @@ test: all guest-tests
 	./tl-run testdata/thread_test.arm64
 	@echo OK
 
+app: tl
+	mkdir -p build/MiniApp.app/Contents/MacOS
+	clang -target arm64-apple-macosx13.0 -isysroot $(SDK) -O2 -o build/MiniApp.app/Contents/MacOS/MiniApp apps/MiniApp/main.m -framework Cocoa
+	cp apps/MiniApp/Info.plist build/MiniApp.app/Contents/Info.plist
+	codesign --force --sign - build/MiniApp.app 2>/dev/null || true
+	@echo "Built build/MiniApp.app - run with: ./tl-run build/MiniApp.app"
+
 clean:
 	rm -f tl tl-run tl-info tl-list-imports
 
-.PHONY: all clean guest-tests test
+.PHONY: all clean guest-tests test app

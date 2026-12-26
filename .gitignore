@@ -5,3 +5,4 @@
 *.dSYM/
 testdata/
 .DS_Store
+build/

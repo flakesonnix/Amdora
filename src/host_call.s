@@ -78,14 +78,14 @@ _tl_host_call_fp:
 	testq	%rcx,%rcx
 	jz	2f
 	rep	movsq
-2:	movq	(%r12),%xmm0
-	movq	8(%r12),%xmm1
-	movq	16(%r12),%xmm2
-	movq	24(%r12),%xmm3
-	movq	32(%r12),%xmm4
-	movq	40(%r12),%xmm5
-	movq	48(%r12),%xmm6
-	movq	56(%r12),%xmm7
+2:	movups	(%r12),%xmm0
+	movups	16(%r12),%xmm1
+	movups	32(%r12),%xmm2
+	movups	48(%r12),%xmm3
+	movups	64(%r12),%xmm4
+	movups	80(%r12),%xmm5
+	movups	96(%r12),%xmm6
+	movups	112(%r12),%xmm7
 	movq	16(%rbp),%r9		/* gp5 */
 	movq	-72(%rbp),%r8		/* gp4 */
 	movq	-64(%rbp),%rcx		/* gp3 */
@@ -96,7 +96,7 @@ _tl_host_call_fp:
 	call	*%r11
 	testq	%r14,%r14
 	jz	3f
-	movq	%xmm0,(%r14)
+	movups	%xmm0,(%r14)
 3:	movq	-8(%rbp),%r12
 	movq	-16(%rbp),%r13
 	movq	-24(%rbp),%r14

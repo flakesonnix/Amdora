@@ -31,14 +31,15 @@
 #include <mach-o/fixup-chains.h>
 #include <libkern/OSByteOrder.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <libgen.h>
 #include <pthread.h>
 
 extern long tl_host_call(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
                          uint64_t *stack_args, long n_stack);
 extern long tl_host_call_fp(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
-                            uint64_t *fp_bits, long nfp, uint64_t *stack_args, long n_stack,
-                            uint64_t *fp_out);
+                            unsigned __int128 *fp_bits, long nfp, uint64_t *stack_args, long n_stack,
+                            unsigned __int128 *fp_out);
 extern char **environ;
 
 /* ---------------- utilities ---------------- */
@@ -101,6 +102,8 @@ static const char *variadic_fixed(const char*n,int*fixed){
     return NULL;
 }
 static pthread_mutex_t g_imports_lock = PTHREAD_MUTEX_INITIALIZER;
+static char *g_libs[32]; static int g_nlibs=0;
+static void* g_libhandles[32];
 static void* resolve_symbol(const char *sym){
     pthread_mutex_lock(&g_imports_lock);
     const char *name=sym; if(name[0]=='_') name++; /* Mach-O leading underscore */
@@ -108,6 +111,13 @@ static void* resolve_symbol(const char *sym){
     void *fn=NULL;
     if(!g_libsystem) g_libsystem=dlopen("/usr/lib/libSystem.B.dylib",RTLD_NOW|RTLD_GLOBAL);
     if(g_libsystem) fn=dlsym(g_libsystem,name);
+    if(!fn) fn=dlsym(RTLD_DEFAULT,name);
+    if(!fn){
+        for(int i=0;i<g_nlibs;i++){
+            if(!g_libhandles[i]) g_libhandles[i]=dlopen(g_libs[i],RTLD_NOW|RTLD_GLOBAL);
+            if(g_libhandles[i]){ fn=dlsym(g_libhandles[i],name); if(fn) break; }
+        }
+    }
     if(!fn) fn=dlsym(RTLD_DEFAULT,name);
     if(!fn && !strcmp(name,"dyld_stub_binder")) fn=(void*)host_stub;
     if(!fn){
@@ -234,6 +244,10 @@ static bool load_file(const char*path){
                 g_lazy_off=d->lazy_bind_off; g_lazy_size=d->lazy_bind_size; break; }
             case LC_SYMTAB: { struct symtab_command *s=(void*)lc; g_symoff=s->symoff; g_nsyms=s->nsyms; g_stroff=s->stroff; g_strsize=s->strsize; break; }
             case LC_DYSYMTAB: { struct dysymtab_command *d=(void*)lc; g_indirect_off=d->indirectsymoff; g_nindirect=d->nindirectsyms; break; }
+            case LC_LOAD_DYLIB: case LC_LOAD_WEAK_DYLIB: case LC_REEXPORT_DYLIB: case LC_LOAD_UPWARD_DYLIB: {
+                struct dylib_command *d=(void*)lc;
+                if(g_nlibs<32) g_libs[g_nlibs++]=strdup((char*)lc+d->dylib.name.offset);
+                break; }
             case LC_THREAD: case LC_UNIXTHREAD: {
                 struct thread_command *t=(void*)lc; uint32_t *fl=(void*)((char*)lc+sizeof(*lc));
                 /* flavor COUNT... pc is at offset for arm64_thread_state64: x[29],sp,pc */
@@ -492,7 +506,7 @@ static bool try_printf_fp(const char*name,void*fn,int fixed){
     if(!hasf) return false;
     uint64_t gp[6]={0}; for(int i=0;i<fixed&&i<6;i++) gp[i]=cpu.x[i];
     int ngp=fixed, nfp=0, ns=0, slot=0;
-    uint64_t fp[8]={0}, sbuf[16]={0};
+    unsigned __int128 fp[8]={0}; uint64_t sbuf[16]={0};
     uint64_t *gs=(uint64_t*)(uintptr_t)cpu.sp;
     #define GP_OR_STACK(v) do{ uint64_t _v=(v); if(ngp<6) gp[ngp++]=_v; else if(ns<16) sbuf[ns++]=_v; }while(0)
     for(int i=0;fmt[i];i++){
@@ -532,7 +546,179 @@ static void thread_map_remove_locked(ThreadCtx *ctx){
     ThreadCtx **pp=&g_threads;
     while(*pp){ if(*pp==ctx){ *pp=ctx->next; return; } pp=&(*pp)->next; }
 }
+/* ---- objc_msgSend bridging: canonical SEL + signature-driven marshaling ---- */
+typedef void *(*tl_selreg_fn)(const char*);
+typedef void *(*tl_objclass_fn)(void*);
+typedef void *(*tl_getmeth_fn)(void*, void*);
+typedef const char *(*tl_getenc_fn)(void*);
+typedef const char *(*tl_sizealign_fn)(const char*, unsigned long*, unsigned long*);
+static tl_selreg_fn p_sel_registerName_fn;
+static tl_objclass_fn p_object_getClass_fn;
+static tl_getmeth_fn p_getinst_fn, p_getcls_fn;
+static tl_getenc_fn p_getenc_fn;
+static tl_sizealign_fn p_sizealign_fn;
+static int objc_rt_ready=0, objc_rt_tried=0;
+static int objc_rt_init(void){
+    if(objc_rt_ready) return 1; if(objc_rt_tried) return 0; objc_rt_tried=1;
+    void *lo=dlopen("/usr/lib/libobjc.A.dylib",RTLD_NOW|RTLD_GLOBAL); if(!lo) return 0;
+    p_sel_registerName_fn=(tl_selreg_fn)dlsym(lo,"sel_registerName");
+    p_object_getClass_fn=(tl_objclass_fn)dlsym(lo,"object_getClass");
+    p_getinst_fn=(tl_getmeth_fn)dlsym(lo,"class_getInstanceMethod");
+    p_getcls_fn=(tl_getmeth_fn)dlsym(lo,"class_getClassMethod");
+    p_getenc_fn=(tl_getenc_fn)dlsym(lo,"method_getTypeEncoding");
+    void *cf=dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",RTLD_NOW|RTLD_GLOBAL);
+    if(cf) p_sizealign_fn=(tl_sizealign_fn)dlsym(cf,"NSGetSizeAndAlignment");
+    if(p_sel_registerName_fn&&p_object_getClass_fn&&p_getinst_fn&&p_getenc_fn&&p_sizealign_fn){ objc_rt_ready=1; return 1; }
+    return 0;
+}
+static const char* objc_skip_quals(const char*p){ while(*p && strchr("rnNoORV",*p)) p++; return p; }
+static const char* objc_skip_digits(const char*p){ while(isdigit((unsigned char)*p)) p++; return p; }
+static const char* objc_type_end(const char*p){
+    p=objc_skip_quals(p);
+    if(!*p) return p;
+    if(*p=='{'||*p=='['){ char open=*p, close=open=='{'?'}':']'; int depth=0; while(*p){ if(*p==open)depth++; else if(*p==close){depth--; if(!depth){p++;break;}} p++; } return p; }
+    if(*p=='^') return objc_type_end(p+1);
+    if(*p=='"'){ p++; while(*p&&*p!='"')p++; if(*p)p++; return p; }
+    return p+1;
+}
+typedef struct { int is_struct, is_fp_hfa, scalar_fp, fp_leaves, all_double, all_float; unsigned long size; } ObjCType;
+static void objc_classify(const char*p, ObjCType*ti){
+    memset(ti,0,sizeof(*ti)); ti->all_double=1; ti->all_float=1;
+    p=objc_skip_quals(p);
+    unsigned long sz=0; p_sizealign_fn(p,&sz,NULL); ti->size=sz;
+    if(p[0]!='{'){ ti->scalar_fp=(p[0]=='f'||p[0]=='d'); if(p[0]=='f')ti->all_double=0; else if(p[0]=='d')ti->all_float=0; return; }
+    ti->is_struct=1; ti->is_fp_hfa=1;
+    const char*eq=strchr(p,'=');
+    if(!eq){ ti->is_fp_hfa=0; return; }
+    const char*f=eq+1;
+    while(*f && *f!='}'){
+        f=objc_skip_digits(objc_skip_quals(f));
+        if(*f=='}') break;
+        if(*f=='"'){ f++; while(*f&&*f!='"')f++; if(*f)f++; continue; }
+        if(!*f||*f=='}') break;
+        ObjCType sub; objc_classify(f,&sub);
+        if(sub.is_struct){
+            if(!sub.is_fp_hfa) ti->is_fp_hfa=0;
+            ti->fp_leaves+=sub.fp_leaves; ti->all_double&=sub.all_double; ti->all_float&=sub.all_float;
+        } else if(sub.scalar_fp){
+            ti->fp_leaves++; if(f[0]=='f')ti->all_double=0; else ti->all_float=0;
+        } else { ti->is_fp_hfa=0; ti->all_double=0; ti->all_float=0; }
+        f=objc_type_end(f);
+    }
+    if(!ti->fp_leaves) ti->is_fp_hfa=0;
+}
+static bool try_msgsend(const char*name,void*fn){
+    int is_stret=strstr(name,"_stret")!=NULL;
+    int is_super=strstr(name,"Super")!=NULL;
+    if(!objc_rt_init()) return false;
+    uint64_t recv = is_super? rd_mem(cpu.x[0],8) : cpu.x[0];
+    uint64_t selguest=cpu.x[1];
+    if(!selguest) return false;
+    char selbuf[512]; selbuf[0]=0;
+    for(int i=0;i<500;i++){ char c=(char)rd_mem(selguest+(uint64_t)i,1); selbuf[i]=c; if(!c) break; selbuf[511]=0; }
+    void *hsel=p_sel_registerName_fn(selbuf);
+    if(!hsel) return false;
+    if(!recv){ cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return true; }
+    uint64_t isa=rd_mem(recv,8);
+    if(in_regions(isa,1)){
+        if(g_trace_imports) fprintf(stderr,"tl-run: objc_msgSend to guest-defined object sel=%s: returning nil (guest classes not yet registered)\n",selbuf);
+        cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return true;
+    }
+    void *meth=NULL;
+    if(is_super){
+        uint64_t sup=rd_mem(cpu.x[0]+8,8);
+        meth=p_getinst_fn((void*)sup,hsel);
+        if(!meth) meth=p_getcls_fn((void*)sup,hsel);
+        if(!meth) meth=p_getcls_fn((void*)recv,hsel);
+    } else {
+        void *cls=p_object_getClass_fn((void*)recv);
+        if(cls){ meth=p_getinst_fn(cls,hsel); if(!meth) meth=p_getcls_fn(cls,hsel); }
+        if(!meth) meth=p_getcls_fn((void*)recv,hsel);
+    }
+    uint64_t *gs=(uint64_t*)(uintptr_t)cpu.sp;
+    if(!meth){
+        long r=tl_host_call(fn,(long)(is_super?cpu.x[0]:recv),(long)(intptr_t)hsel,cpu.x[2],cpu.x[3],cpu.x[4],cpu.x[5],gs,8);
+        cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]); return true;
+    }
+    const char*enc_host=p_getenc_fn(meth); if(!enc_host) return false;
+    char enc[1024]; snprintf(enc,sizeof(enc),"%s",enc_host);
+    const char *p=objc_skip_quals(enc);
+    const char *rend=objc_type_end(p);
+    char retcopy[256]; size_t rl=(size_t)(rend-p); if(rl>=sizeof(retcopy)) rl=sizeof(retcopy)-1;
+    memcpy(retcopy,p,rl); retcopy[rl]=0;
+    p=rend;
+    for(int k=0;k<2;k++){ p=objc_skip_digits(objc_skip_quals(p)); if(!*p) break; p=objc_type_end(p); }
+    uint64_t gp[6]={0}; unsigned __int128 fp[8]={0};
+    unsigned char stackbytes[512]={0}; int nsb=0;
+    int gp_dst=0;
+    if(is_stret) gp[gp_dst++]=cpu.x[8];
+    gp[gp_dst++]= is_super? cpu.x[0] : recv;
+    gp[gp_dst++]= (uint64_t)(uintptr_t)hsel;
+    int gp_src=2, gs_idx=0, fp_src=0, fp_dst=0, varargs=0;
+    while(*p){
+        p=objc_skip_digits(objc_skip_quals(p));
+        if(!*p) break;
+        if(*p=='.'){ varargs=1; break; }
+        ObjCType ti; objc_classify(p,&ti);
+        const char *tend=objc_type_end(p);
+        if(ti.is_struct && ti.is_fp_hfa){
+            if(ti.size<=16){
+                unsigned char srcb[16]={0};
+                if(ti.all_float && !ti.all_double){ memcpy(srcb,&cpu.v[fp_src],16); fp_src+=1; }
+                else { for(int k=0;k<ti.fp_leaves;k++){ uint64_t v=cpu.v[fp_src+k][0]; memcpy(srcb+k*8,&v,8); } fp_src+=ti.fp_leaves; }
+                int slots=(int)((ti.size+15)/16);
+                for(int s2=0;s2<slots&&fp_dst<8;s2++){ memcpy(&fp[fp_dst],srcb+s2*16,16); fp_dst++; }
+            } else {
+                for(int k=0;k<ti.fp_leaves;k++){ uint64_t v=cpu.v[fp_src++][0]; if(nsb+8<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,&v,8); nsb+=8; } }
+            }
+        } else if(!ti.is_struct && ti.scalar_fp){
+            uint64_t v=cpu.v[fp_src++][0];
+            if(fp_dst<8) fp[fp_dst++]=v;
+            else if(nsb+8<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+        } else if(ti.is_struct && ti.size<=16){
+            int slots=(int)((ti.size+7)/8);
+            for(int s2=0;s2<slots;s2++){
+                uint64_t v= gp_src<8? cpu.x[gp_src++] : gs[gs_idx++];
+                if(gp_dst<6) gp[gp_dst++]=v;
+                else if(nsb+8<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+            }
+        } else if(ti.is_struct){
+            if(ti.size<=(unsigned long)(sizeof(stackbytes)-nsb)) memcpy(stackbytes+nsb,(void*)(uintptr_t)cpu.sp+(size_t)gs_idx*8,ti.size<256?ti.size:256);
+            nsb+=(int)(ti.size<512?ti.size:512);
+            gs_idx+=(int)((ti.size+7)/8);
+        } else {
+            uint64_t v= gp_src<8? cpu.x[gp_src++] : gs[gs_idx++];
+            if(gp_dst<6) gp[gp_dst++]=v;
+            else if(nsb+8<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+        }
+        p=tend;
+    }
+    if(varargs){
+        while(gp_src<8){
+            uint64_t v= gp_src<8? cpu.x[gp_src++] : gs[gs_idx++];
+            if(gp_dst<6) gp[gp_dst++]=v;
+            else if(nsb+8<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+        }
+        while(fp_src<8&&fp_dst<8) fp[fp_dst++]=cpu.v[fp_src++][0];
+    }
+    if(g_trace_imports) fprintf(stderr,"tl-run: msgSend %s recv=%#llx nfp=%d nsb=%d\n",selbuf,(unsigned long long)recv,fp_dst,nsb);
+    unsigned __int128 fpout=0;
+    long r=tl_host_call_fp(fn,gp[0],gp[1],gp[2],gp[3],gp[4],gp[5],fp,fp_dst,(uint64_t*)stackbytes,(nsb+7)/8,&fpout);
+    cpu.x[0]=(uint64_t)r;
+    {
+        ObjCType rti; objc_classify(retcopy,&rti);
+        const char *rc=objc_skip_quals(retcopy);
+        if(!rti.is_struct && rc[0]=='f'){ cpu.v[0][0]=(uint32_t)fpout; cpu.v[0][1]=0; }
+        else if(!rti.is_struct && rc[0]=='d'){ memcpy(cpu.v[0],&fpout,8); cpu.v[0][1]=0; }
+        else if(rti.is_struct && rti.is_fp_hfa && rti.size<=16){ memcpy(cpu.v[0],&fpout,16); }
+    }
+    cpu.pc=strip_pac(cpu.x[30]);
+    return true;
+}
 static void host_call_dispatch(const char*name,void*fn){
+    if(!strcmp(name,"objc_msgSend")||!strcmp(name,"objc_msgSend_stret")||!strcmp(name,"objc_msgSendSuper")||!strcmp(name,"objc_msgSendSuper_stret")){
+        if(try_msgsend(name,fn)) return;
+    }
     if(!strcmp(name,"pthread_create")){
         uint64_t out_thread=cpu.x[0], attr=cpu.x[1];
         if(attr && g_trace_imports) fprintf(stderr,"tl-run: pthread_create attr %#llx ignored (host defaults used)\n",(unsigned long long)attr);
@@ -581,13 +767,13 @@ static void host_call_dispatch(const char*name,void*fn){
     }
     int mnfp=math_fp_nargs(name);
     if(mnfp){
-        uint64_t fp[8]={0}; for(int i=0;i<mnfp;i++) fp[i]=cpu.v[i][0];
+        unsigned __int128 fp[8]={0}; for(int i=0;i<mnfp;i++) fp[i]=cpu.v[i][0];
         uint64_t *sargs=NULL; long ns=0;
         if(in_regions(cpu.sp,64)){ sargs=(uint64_t*)(uintptr_t)cpu.sp; ns=8; }
-        uint64_t out=0;
+        unsigned __int128 out=0;
         if(g_trace_imports) fprintf(stderr,"tl-run: FP host call %s nfp=%d\n",name,mnfp);
         long r=tl_host_call_fp(fn,cpu.x[0],cpu.x[1],cpu.x[2],cpu.x[3],cpu.x[4],cpu.x[5],fp,mnfp,sargs,ns,&out);
-        cpu.x[0]=(uint64_t)r; cpu.v[0][0]=out; cpu.v[0][1]=0;
+        cpu.x[0]=(uint64_t)r; memcpy(cpu.v[0],&out,16);
         cpu.pc=strip_pac(cpu.x[30]); return;
     }
     { int fx=-1; if(variadic_fixed(name,&fx) && try_printf_fp(name,fn,fx)) return; }
@@ -689,6 +875,20 @@ static int run_interp(void){
             int64_t imm=sext((insn>>5)&0x3FFF,14)<<2; int rt=insn&31;
             bool b=(cpu.x[rt]>>bit)&1;
             cpu.pc= ((nz?b:!b)? pc+imm:next); continue;
+        }
+        /* Branch-authenticated branches (arm64e): strip PAC, ignore diversity */
+        if(((insn>>24)&0xFF)==0xD7 && ((insn>>22)&1)==0){
+            int rn=(insn>>5)&31;
+            if((insn>>21)&1) cpu.x[30]=next; /* BLRAA */
+            cpu.pc=strip_pac(cpu.x[rn]); continue;
+        }
+        if(((insn>>24)&0xFF)==0xD6 && ((insn>>21)&7)==0 && ((insn>>5)&31)!=0 && (insn&31)==31 && ((insn>>10)&63)==2){
+            int rn=(insn>>5)&31;
+            if(((insn>>21)&1)) cpu.x[30]=next;
+            cpu.pc=strip_pac(cpu.x[rn]); continue;
+        }
+        if((insn>>16)==0xD65F && ((insn>>5)&31)==31 && (insn&31)==31 && ((insn>>12)&15)==0){
+            cpu.pc=strip_pac(cpu.x[30]); continue; /* RETAA / RETAB */
         }
         /* BR / BLR / RET */
         if((insn&0xFFFFFC1F)==0xD61F0000 || (insn&0xFFFFFC1F)==0xD63F0000 || (insn&0xFFFFFC1F)==0xD65F0000){
@@ -1525,6 +1725,77 @@ static void* guest_thread_entry(void *a){
     return rv;
 }
 
+/* ---------------- .app bundle resolution ---------------- */
+static unsigned char* read_all_file(const char*path,size_t*out_sz){
+    FILE*f=fopen(path,"rb"); if(!f) return NULL;
+    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    unsigned char*b=malloc(sz+1); if(fread(b,1,sz,f)!=(size_t)sz){fclose(f);free(b);return NULL;}
+    fclose(f); b[sz]=0; *out_sz=sz; return b;
+}
+static uint64_t be_int(const unsigned char*p,int n){ uint64_t v=0; for(int i=0;i<n;i++) v=(v<<8)|p[i]; return v; }
+static int bplist_read_string(const unsigned char*d,size_t sz,size_t off,char*buf,size_t bufsz){
+    if(off>=sz) return 0;
+    unsigned char marker=d[off]; int type=marker>>4, info=marker&15; size_t pos=off+1; uint64_t len=info;
+    if(info==15){ if(pos>=sz) return 0; unsigned char m2=d[pos++]; int nb=1<<(m2&15); if(pos+nb>sz) return 0; len=be_int(d+pos,nb); pos+=nb; }
+    if(type==5){ if(pos+len>sz||len>=bufsz) return 0; memcpy(buf,d+pos,len); buf[len]=0; return 1; }
+    if(type==6){ if(pos+len*2>sz||len>=bufsz) return 0; for(uint64_t i=0;i<len;i++){ uint16_t c=(d[pos+2*i]<<8)|d[pos+2*i+1]; buf[i]= c<128?(char)c:'?'; } buf[len]=0; return 1; }
+    return 0;
+}
+static char* plist_exec_bplist(const unsigned char*d,size_t sz){
+    if(sz<40||memcmp(d,"bplist00",8)) return NULL;
+    const unsigned char*tr=d+sz-32;
+    int offsz=tr[6], refsz=tr[7];
+    uint64_t numobj=be_int(tr+8,8), top=be_int(tr+16,8), offtab=be_int(tr+24,8);
+    if(!offsz||!refsz||offtab+numobj*(uint64_t)offsz>sz||top>=numobj) return NULL;
+    #define BP_OFF(idx) be_int(d+offtab+(uint64_t)(idx)*offsz,offsz)
+    size_t toff=(size_t)BP_OFF(top); if(toff>=sz) return NULL;
+    unsigned char marker=d[toff]; if((marker>>4)!=0xD) return NULL;
+    int info=marker&15; size_t pos=toff+1; uint64_t count=info;
+    if(info==15){ unsigned char m2=d[pos++]; int nb=1<<(m2&15); count=be_int(d+pos,nb); pos+=nb; }
+    if(pos+count*2*(size_t)refsz>sz) return NULL;
+    char *result=NULL;
+    for(uint64_t i=0;i<count;i++){
+        uint64_t kref=be_int(d+pos+i*refsz,refsz);
+        uint64_t vref=be_int(d+pos+(count+i)*refsz,refsz);
+        if(kref>=numobj||vref>=numobj) continue;
+        char key[128];
+        if(bplist_read_string(d,sz,(size_t)BP_OFF(kref),key,sizeof(key)) && !strcmp(key,"CFBundleExecutable")){
+            char val[512];
+            if(bplist_read_string(d,sz,(size_t)BP_OFF(vref),val,sizeof(val))) result=strdup(val);
+            break;
+        }
+    }
+    #undef BP_OFF
+    return result;
+}
+static char* plist_exec_xml(const char*s){
+    const char*k=strstr(s,"CFBundleExecutable"); if(!k) return NULL;
+    const char*v=strstr(k,"<string>"); if(!v) return NULL; v+=8;
+    const char*e=strchr(v,'<'); if(!e) return NULL;
+    size_t len=e-v; if(!len||len>=512) return NULL;
+    char*r=malloc(len+1); memcpy(r,v,len); r[len]=0; return r;
+}
+static char* resolve_app_path(const char*path){
+    struct stat st;
+    if(stat(path,&st)!=0 || !S_ISDIR(st.st_mode)) return strdup(path);
+    char dir[4096]; snprintf(dir,sizeof(dir),"%s",path);
+    size_t dl=strlen(dir); while(dl>1&&dir[dl-1]=='/') dir[--dl]=0;
+    char plist[4096]; snprintf(plist,sizeof(plist),"%s/Contents/Info.plist",dir);
+    char *execname=NULL;
+    size_t psz=0; unsigned char*pd=read_all_file(plist,&psz);
+    if(pd){ if(psz>=8&&!memcmp(pd,"bplist00",8)) execname=plist_exec_bplist(pd,psz); else execname=plist_exec_xml((char*)pd); free(pd); }
+    char cand[4096];
+    if(execname){ snprintf(cand,sizeof(cand),"%s/Contents/MacOS/%s",dir,execname); free(execname); return strdup(cand); }
+    /* fallback: <BundleName>.app -> Contents/MacOS/<BundleName> */
+    const char*base=strrchr(dir,'/'); base=base?base+1:dir;
+    char name[512]; snprintf(name,sizeof(name),"%s",base);
+    size_t nl=strlen(name); if(nl>4&&!strcmp(name+nl-4,".app")) name[nl-4]=0;
+    snprintf(cand,sizeof(cand),"%s/Contents/MacOS/%s",dir,name);
+    if(access(cand,F_OK)==0) return strdup(cand);
+    fprintf(stderr,"tl-run: %s is a bundle but no CFBundleExecutable found in Contents/Info.plist\n",path);
+    return NULL;
+}
+
 /* ---------------- setup & main ---------------- */
 static int run_mode(const char*path,int guest_argc,char**guest_argv){
     if(getenv("TL_TRACE")) g_trace=true;
@@ -1593,6 +1864,9 @@ int main(int argc,char**argv){
     else { usage(argv[0]); return 2; }
     if(argc<=start){ usage(argv[0]); return 2; }
     const char *path=argv[start];
+    char *resolved=resolve_app_path(path);
+    if(!resolved) return 126;
+    path=resolved; argv[start]=resolved;
     if(!strcmp(mode,"info")) return info_mode(path);
     if(!strcmp(mode,"imports")){ 
         if(!load_file(path)) return 126;
