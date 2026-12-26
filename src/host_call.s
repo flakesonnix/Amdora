@@ -104,3 +104,39 @@ _tl_host_call_fp:
 	movq	%rbp,%rsp
 	popq	%rbp
 	ret
+
+/* tl_imp_trampoline: host IMP entry for mirror-class guest methods.
+   Entry (SysV): rdi=self, rsi=_cmd, rdx/rcx/r8/r9 GP args, xmm0-7 FP args, stack args above return addr.
+   Saves all arg regs into a 192-byte ctx on stack, calls tl_trampoline_handler(ctx),
+   then loads return rax=ctx.gp[0], rdx=ctx.gp[1], xmm0=ctx.fp[0]. */
+	.globl	_tl_imp_trampoline
+	.align	4
+_tl_imp_trampoline:
+	pushq	%rbp
+	movq	%rsp,%rbp
+	subq	$192,%rsp
+	movq	%rdi,0(%rsp)
+	movq	%rsi,8(%rsp)
+	movq	%rdx,16(%rsp)
+	movq	%rcx,24(%rsp)
+	movq	%r8,32(%rsp)
+	movq	%r9,40(%rsp)
+	movaps	%xmm0,48(%rsp)
+	movaps	%xmm1,64(%rsp)
+	movaps	%xmm2,80(%rsp)
+	movaps	%xmm3,96(%rsp)
+	movaps	%xmm4,112(%rsp)
+	movaps	%xmm5,128(%rsp)
+	movaps	%xmm6,144(%rsp)
+	movaps	%xmm7,160(%rsp)
+	movq	%rax,184(%rsp)
+	leaq	16(%rbp),%rax
+	movq	%rax,176(%rsp)
+	movq	%rsp,%rdi
+	call	_tl_trampoline_handler
+	movq	0(%rsp),%rax
+	movq	8(%rsp),%rdx
+	movaps	48(%rsp),%xmm0
+	addq	$192,%rsp
+	popq	%rbp
+	ret

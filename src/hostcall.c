@@ -260,6 +260,17 @@ static tl_msgsend_fn p_objc_msgSend_stret_fn;
 typedef unsigned long (*tl_getinstsize_fn)(void*);
 static tl_getinstsize_fn p_class_getInstanceSize_fn;
 typedef unsigned char (*tl_ismeta_fn)(void*);
+typedef void *(*tl_getsuper_fn)(void*);
+static tl_getsuper_fn p_class_getSuperclass_fn;
+static int tl_class_is_kind(uint64_t k,uint64_t want){
+    for(int hops=0;k&&hops<256;hops++){
+        if(k==want) return 1;
+        if(in_regions(k,40)) k=rd_mem(k+8,8);
+        else if(p_class_getSuperclass_fn) k=(uint64_t)(uintptr_t)p_class_getSuperclass_fn((void*)(uintptr_t)k);
+        else break;
+    }
+    return 0;
+}
 static tl_ismeta_fn p_class_isMetaClass_fn;
 uint32_t tl_host_instance_size(uint64_t hostcls){
     return (hostcls&&p_class_getInstanceSize_fn)? (uint32_t)p_class_getInstanceSize_fn((void*)(uintptr_t)hostcls):8;
@@ -293,6 +304,7 @@ static int objc_rt_init(void){
     p_objc_msgSend_stret_fn=(tl_msgsend_fn)dlsym(lo,"objc_msgSend_stret");
     p_class_getInstanceSize_fn=(tl_getinstsize_fn)dlsym(lo,"class_getInstanceSize");
     p_class_isMetaClass_fn=(tl_ismeta_fn)dlsym(lo,"class_isMetaClass");
+    p_class_getSuperclass_fn=(tl_getsuper_fn)dlsym(lo,"class_getSuperclass");
     if(p_sel_registerName_fn&&p_object_getClass_fn&&p_getinst_fn&&p_getenc_fn&&p_sizealign_fn){ objc_rt_ready=1; return 1; }
     return 0;
 }
@@ -529,6 +541,8 @@ typedef struct { uint64_t guest; void *proxy; struct TlProxyEnt *next_dummy; } T
 static struct { uint64_t guest; void *proxy; } tl_proxies[4096];
 static int tl_nproxies=0;
 static uint32_t tl_corrected_size(uint64_t klass);
+extern void tl_imp_trampoline(void);
+static int guest_collect_methods(uint64_t start_node,uint64_t kc_class,int class_method,char **out_sels,char **out_types,int maxout);
 /* ---- mirror classes: host subclasses for guest classes with host superclasses ---- */
 typedef struct { uint64_t gklass; void *mclass; } TlMirrorEnt;
 static TlMirrorEnt tl_mirrors[1024]; static int tl_nmirrors=0;
@@ -588,14 +602,39 @@ static void *tl_mirror_class_for(uint64_t gklass){
     else snprintf(mname,sizeof(mname),"%sTlM%llx",nmbuf[0]?nmbuf:"Guest",(unsigned long long)gklass);
     uint32_t want_sz=tl_corrected_size(gklass);
     unsigned long extra = want_sz>super_sz? (unsigned long)(want_sz-super_sz):0;
-    void *cls=p_allocateClassPair_fn(super_cls,mname,extra);
+    void *cls=p_allocateClassPair_fn(super_cls,mname,0);
     if(!cls) return NULL;
-    p_class_addIvar_fn(cls,"tl_guest",8,3,"@");
+    /* NOTE: modern libobjc ignores extraBytes in instanceSize allocation (verified
+       empirically: usable size stayed 16 with extra=333). Reserve the guest ivar
+       space with one dummy ivar instead, sized to the corrected guest layout. */
+    if(extra>0) p_class_addIvar_fn(cls,"tl_space",(size_t)extra,3,"@");
     p_class_addMethod_fn(cls,p_sel_registerName_fn("forwardInvocation:"),(void*)tl_proxy_forwardInvocation,"v@:@");
     p_class_addMethod_fn(cls,p_sel_registerName_fn("methodSignatureForSelector:"),(void*)tl_proxy_methodSignature,"@@:@");
     p_class_addMethod_fn(cls,p_sel_registerName_fn("conformsToProtocol:"),(void*)tl_proxy_conforms,"B@:@");
     p_class_addMethod_fn(cls,p_sel_registerName_fn("isKindOfClass:"),(void*)tl_proxy_isKindOfClass,"B@:@");
     p_class_addMethod_fn(cls,p_sel_registerName_fn("superclass"),(void*)tl_mirror_superclass_imp,"@@:");
+    {
+        /* register a trampoline IMP for every guest method (instance + class sides) */
+        static const char *skip_sels[]={"forwardInvocation:","methodSignatureForSelector:","conformsToProtocol:","isKindOfClass:","superclass",NULL};
+        char **sels[2]; char **typs[2]; int counts[2]={0,0};
+        for(int side=0;side<2;side++){
+            sels[side]=calloc(1024,sizeof(char*)); typs[side]=calloc(1024,sizeof(char*));
+            uint64_t start_node = side==0? gklass : rd_mem(gklass,8);
+            counts[side]=guest_collect_methods(start_node,gklass,side,sels[side],typs[side],1024);
+        }
+        void *meta=p_object_getClass_fn(cls);
+        for(int side=0;side<2;side++){
+            void *target = side==0? cls : meta;
+            if(!target) continue;
+            for(int i=0;i<counts[side];i++){
+                int skip=0;
+                for(int j=0;skip_sels[j];j++) if(!strcmp(sels[side][i],skip_sels[j])) skip=1;
+                if(skip) continue;
+                p_class_addMethod_fn(target,p_sel_registerName_fn(sels[side][i]),(void*)tl_imp_trampoline,typs[side][i]);
+            }
+        }
+        for(int side=0;side<2;side++){ for(int i=0;i<counts[side];i++){ free(sels[side][i]); free(typs[side][i]); } free(sels[side]); free(typs[side]); }
+    }
     p_registerClassPair_fn(cls);
     if(tl_nmirrors<1024){ tl_mirrors[tl_nmirrors].gklass=gklass; tl_mirrors[tl_nmirrors].mclass=cls; tl_nmirrors++; }
     if(getenv("TL_TRACE_DL")){ const char *sn=""; if(p_objc_getClass_fn){ void *lo2=dlopen("/usr/lib/libobjc.A.dylib",RTLD_NOW|RTLD_GLOBAL); if(lo2){ const char*(*f)(void*)=(const char*(*)(void*))dlsym(lo2,"object_getClassName"); if(f) sn=f(super_cls); } } fprintf(stderr,"tl-run: mirror class for guest %#llx (%s) super=%p (%s) super_sz=%u want=%u extra=%lu\n",(unsigned long long)gklass,nmbuf,super_cls,sn,super_sz,want_sz,extra); }
@@ -755,12 +794,7 @@ static long tl_proxy_isKindOfClass(void *self, void *cmd, void *cls){
     uint64_t k=0; uint64_t guest=tl_resolve_guest_for_proxy(self,&k);
     if(!guest) return 0;
     uint64_t want=(uint64_t)(uintptr_t)cls;
-    for(int hops=0;k&&hops<64;hops++){
-        if(k==want) return 1;
-        if(!in_regions(k,40)) break;
-        k=rd_mem(k+8,8);
-    }
-    return 0;
+    return tl_class_is_kind(k,want);
 }
 static void *tl_proxy_forwardInvocation(void *self, void *cmd, void *inv){
     (void)cmd;
@@ -860,6 +894,229 @@ static void *tl_proxy_forwardInvocation(void *self, void *cmd, void *inv){
     return NULL;
 }
 
+
+/* ---- mirror trampoline: one native IMP for all guest methods on mirror classes ---- */
+typedef struct { uint64_t gp[6]; unsigned __int128 fp[8]; uint64_t *stack_args; uint64_t al; } TlImpCtx;
+extern void tl_imp_trampoline(void);
+static int guest_collect_methods(uint64_t start_node,uint64_t kc_class,int class_method,
+                                 char **out_sels,char **out_types,int maxout){
+    int n=0;
+    uint64_t k=start_node, kc=kc_class;
+    for(int hops=0;k&&hops<64&&n<maxout;hops++){
+        if(!in_regions(k,40)) break;
+        uint64_t ro=rd_mem(k+32,8);
+        /* gather lists: base list + category lists for this node */
+        uint64_t lists[40]; int nl=0;
+        if(ro&&in_regions(ro,64)&&rd_mem(ro+32,8)) lists[nl++]=rd_mem(ro+32,8);
+        for(int ci=0;ci<g_ngcats&&nl<40;ci++){
+            uint64_t cml=0;
+            if(class_method){ if(g_gcats[ci].cls==kc) cml=g_gcats[ci].class_ml; }
+            else if(g_gcats[ci].cls==k) cml=g_gcats[ci].inst_ml;
+            if(cml) lists[nl++]=cml;
+        }
+        for(int li=0;li<nl&&n<maxout;li++){
+            uint64_t ml=lists[li];
+            if(!ml||!in_regions(ml,8)) continue;
+            uint32_t w0=(uint32_t)rd_mem(ml,4), cnt=(uint32_t)rd_mem(ml+4,4);
+            uint32_t entsize=w0&0xFFFF; int is_small=(w0>>16)&0x8000;
+            if(cnt>=100000||(is_small&&entsize!=12)||(!is_small&&entsize<24)) continue;
+            for(uint32_t i=0;i<cnt&&n<maxout;i++){
+                uint64_t e=ml+8+(uint64_t)i*(is_small?12:entsize);
+                if(!in_regions(e,is_small?12:24)) break;
+                uint64_t namep, typesp=0;
+                if(is_small){ namep=e+(int64_t)(int32_t)rd_mem(e,4); typesp=(e+4)+(int64_t)(int32_t)rd_mem(e+4,4); }
+                else { namep=rd_mem(e,8); typesp=rd_mem(e+8,8); }
+                char selbuf2[512];
+                /* resolve name slot to string (direct or sel_t deref) */
+                int ok=0;
+                if(guest_read_objc_str(namep,selbuf2,sizeof(selbuf2))) ok=1;
+                else if(in_regions(namep,8)){
+                    uint64_t v=rd_mem(namep,8);
+                    if(v&&v!=namep&&in_regions(v,1)&&guest_read_objc_str(v,selbuf2,sizeof(selbuf2))) ok=1;
+                }
+                if(!ok||!selbuf2[0]) continue;
+                int dup=0;
+                for(int j=0;j<n;j++) if(!strcmp(out_sels[j],selbuf2)){ dup=1; break; }
+                if(dup) continue;
+                char tbuf[256]; guest_read_cstr(typesp,tbuf,sizeof(tbuf));
+                out_sels[n]=strdup(selbuf2);
+                out_types[n]=strdup(tbuf[0]?tbuf:"v@:");
+                n++;
+            }
+        }
+        uint64_t sup=rd_mem(k+8,8);
+        if(kc&&in_regions(kc,40)) kc=rd_mem(kc+8,8);
+        k=sup;
+    }
+    return n;
+}
+static uint64_t tl_trampoline_resolve_self(uint64_t self,uint64_t *out_klass,int *out_is_class){
+    uint64_t asclass=tl_guest_klass_of_class((void*)(uintptr_t)self);
+    if(asclass){ *out_klass=asclass; *out_is_class=1; return asclass; }
+    void *cls=p_object_getClass_fn?(void*)p_object_getClass_fn((void*)(uintptr_t)self):NULL;
+    uint64_t gk=cls?tl_guest_klass_of_class(cls):0;
+    if(gk){ *out_klass=gk; *out_is_class=0; return self; }
+    uint64_t guest=tl_proxy_guest_obj((void*)(uintptr_t)self);
+    *out_klass=guest?rd_mem(guest,8):0;
+    *out_is_class=0;
+    return guest;
+}
+static int tl_selname_ok(const char *s){
+    if(!s) return 0;
+    for(int i=0;i<200;i++){ unsigned char c=(unsigned char)s[i]; if(!c) return i>0; if(c<32||c>126) return 0; }
+    return 0;
+}
+static int tl_try_trampoline_interp(uint64_t self_in,uint64_t cmd,int *out_is_class,uint64_t *out_guest,uint64_t *out_klass,GuestMethodInfo *out_mi){
+    if(!cmd||!p_sel_getName_fn) return 0;
+    const char *selname=p_sel_getName_fn((void*)(uintptr_t)cmd);
+    if(!tl_selname_ok(selname)) return 0;
+    uint64_t klass=0; int is_class=0;
+    uint64_t guest=tl_trampoline_resolve_self(self_in,&klass,&is_class);
+    if(!guest||!klass) return 0;
+    uint64_t start_node=is_class? rd_mem(klass,8) : klass;
+    uint64_t hs=0;
+    if(!guest_lookup_method2(start_node,klass,is_class,selname,out_mi,&hs)) return 0;
+    *out_is_class=is_class; *out_guest=guest; *out_klass=klass;
+    return 1;
+}
+static int tl_ret_is_sysv_sret(const char *types){
+    if(!types) return 0;
+    const char *rp=objc_skip_quals(types);
+    ObjCType rti; objc_classify(rp,&rti);
+    return rti.is_struct&&(rti.size>16||(!rti.is_fp_hfa&&rti.fp_leaves>0));
+}
+void tl_trampoline_handler(TlImpCtx *ctx){
+    GuestMethodInfo mi; int is_class=0; uint64_t guest=0, klass=0;
+    int sysv_sret=0, found=0;
+    const char *selname=NULL;
+    /* Interpretation A (no sret): self=gp[0], _cmd=gp[1] */
+    if(tl_try_trampoline_interp(ctx->gp[0],ctx->gp[1],&is_class,&guest,&klass,&mi)){
+        if(!tl_ret_is_sysv_sret(mi.types)){ found=1; selname=p_sel_getName_fn((void*)(uintptr_t)ctx->gp[1]); }
+    }
+    if(!found){
+        /* Interpretation B (sret): sret=gp[0], self=gp[1], _cmd=gp[2] */
+        GuestMethodInfo mi2; int ic2=0; uint64_t g2=0,k2=0;
+        if(tl_try_trampoline_interp(ctx->gp[1],ctx->gp[2],&ic2,&g2,&k2,&mi2)&&tl_ret_is_sysv_sret(mi2.types)){
+            found=1; sysv_sret=1; is_class=ic2; guest=g2; klass=k2; mi=mi2;
+            selname=p_sel_getName_fn((void*)(uintptr_t)ctx->gp[2]);
+        }
+    }
+    if(!found){
+        if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: trampoline: no guest IMP for cmd gp1/gp2\n");
+        ctx->gp[0]=0; ctx->gp[1]=0; ctx->fp[0]=0; return;
+    }
+    uint64_t sretptr=sysv_sret?ctx->gp[0]:0;
+    /* parse types: ret, self, cmd, args */
+    const char *p=objc_skip_quals(mi.types);
+    const char *rend=objc_type_end(p);
+    char retcopy[256]; size_t rl=(size_t)(rend-p); if(rl>=sizeof(retcopy)) rl=sizeof(retcopy)-1;
+    memcpy(retcopy,p,rl); retcopy[rl]=0;
+    p=rend;
+    for(int kk=0;kk<2;kk++){ p=objc_skip_digits(objc_skip_quals(p)); if(!*p) break; p=objc_type_end(p); }
+    ObjCType rti; objc_classify(retcopy,&rti);
+    int guest_sret = rti.is_struct&&!rti.is_fp_hfa&&rti.size>16;
+    uint64_t gp[8]={0}; unsigned __int128 fp[8]={0};
+    unsigned char stackbytes[512]={0}; int nsb=0;
+    gp[0]=guest; gp[1]=ctx->gp[sysv_sret?2:1];
+    int gp_src=sysv_sret?3:2, fp_src=0, stk_src=0, gpidx=2, fpidx=0, varargs=0;
+    unsigned char *sretbuf=NULL;
+    uint64_t x8=0;
+    if(guest_sret){
+        if(sysv_sret&&sretptr) x8=sretptr;
+        else { sretbuf=calloc(1,512); x8=(uint64_t)(uintptr_t)sretbuf; }
+    }
+    while(*p){
+        p=objc_skip_digits(objc_skip_quals(p));
+        if(!*p) break;
+        if(*p=='.'){ varargs=1; break; }
+        ObjCType ti; objc_classify(p,&ti);
+        const char *tend=objc_type_end(p);
+        if(ti.is_struct&&ti.is_fp_hfa&&ti.fp_leaves<=4){
+            unsigned char srcb[512]; memset(srcb,0,sizeof(srcb));
+            int cpsz=ti.size<512?(int)ti.size:512;
+            if(ti.size<=32){
+                int slots=(int)((ti.size+15)/16);
+                for(int s2=0;s2<slots;s2++){ if(fp_src<8){ memcpy(srcb+s2*16,&ctx->fp[fp_src++],16); } }
+            } else {
+                for(int s2=0;s2<2&&fp_src<8;s2++) memcpy(srcb+s2*16,&ctx->fp[fp_src++],16);
+                int rem=cpsz-32;
+                if(rem>0){ memcpy(srcb+32,(unsigned char*)(ctx->stack_args+stk_src),rem); stk_src+=(rem+7)/8; }
+            }
+            if(fpidx+ti.fp_leaves<=8){
+                if(ti.all_float&&!ti.all_double){
+                    for(int li=0;li<ti.fp_leaves;li++){ uint32_t fv; memcpy(&fv,srcb+li*4,4); fp[fpidx++]=fv; }
+                } else {
+                    for(int li=0;li<ti.fp_leaves;li++){ uint64_t dv; memcpy(&dv,srcb+li*8,8); fp[fpidx++]=dv; }
+                }
+            } else {
+                if(nsb+cpsz<=512){ memcpy(stackbytes+nsb,srcb,cpsz); nsb+=(cpsz+7)&~7; }
+            }
+        } else if(!ti.is_struct&&ti.scalar_fp){
+            uint64_t v=0; if(fp_src<8){ memcpy(&v,&ctx->fp[fp_src++],8); }
+            if(fpidx<8) fp[fpidx++]=v;
+            else if(nsb+8<=512){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+        } else if(ti.is_struct&&ti.size<=16){
+            int slots=(int)((ti.size+7)/8);
+            for(int s2=0;s2<slots;s2++){
+                uint64_t v= gp_src<6? ctx->gp[gp_src++] : ctx->stack_args[stk_src++];
+                if(gpidx<8) gp[gpidx++]=v;
+                else if(nsb+8<=512){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+            }
+        } else {
+            /* GP scalar or struct-by-reference (both sides pass a value/pointer in a GP slot) */
+            uint64_t v= gp_src<6? ctx->gp[gp_src++] : ctx->stack_args[stk_src++];
+            if(gpidx<8) gp[gpidx++]=v;
+            else if(nsb+8<=512){ memcpy(stackbytes+nsb,&v,8); nsb+=8; }
+        }
+        p=tend;
+    }
+    if(varargs){
+        while(gp_src<6&&gpidx<8) gp[gpidx++]=ctx->gp[gp_src++];
+        while(fp_src<8&&fpidx<8) fp[fpidx++]=ctx->fp[fp_src++];
+        while(gpidx<8&&stk_src<64){ /* remaining stack slots -> guest regs then stack */
+            if(nsb+8>512) break;
+            memcpy(stackbytes+nsb,&ctx->stack_args[stk_src++],8); nsb+=8;
+        }
+    }
+    guest_call_imp_regs(mi.imp,guest,gp,fp,stackbytes,nsb,x8);
+    if(sysv_sret&&sretptr){
+        if(rti.is_struct&&rti.is_fp_hfa){
+            unsigned char packed[64]; memset(packed,0,sizeof(packed));
+            if(rti.all_float&&!rti.all_double){
+                for(int li=0;li<rti.fp_leaves&&li<4;li++){ uint32_t fv=(uint32_t)cpu.v[li][0]; memcpy(packed+li*4,&fv,4); }
+            } else {
+                for(int li=0;li<rti.fp_leaves&&li<4;li++){ uint64_t dv=cpu.v[li][0]; memcpy(packed+li*8,&dv,8); }
+            }
+            memcpy((void*)(uintptr_t)sretptr,packed,rti.size<64?rti.size:64);
+        } else if(rti.is_struct&&rti.size<=16){
+            memcpy((void*)(uintptr_t)sretptr,&cpu.x[0],8);
+            if(rti.size>8) memcpy((void*)(uintptr_t)sretptr+8,&cpu.x[1],8);
+        }
+        ctx->gp[0]=sretptr; ctx->gp[1]=0; ctx->fp[0]=0;
+    } else if(guest_sret&&sretbuf){
+        /* SysV register return for large struct is impossible (caller used plain msgSend):
+           bytes are in sretbuf; nothing sensible to return in regs. */
+        ctx->gp[0]=x8; ctx->gp[1]=0; ctx->fp[0]=0;
+    } else {
+        ctx->gp[0]=cpu.x[0]; ctx->gp[1]=cpu.x[1];
+        if(rti.is_struct&&rti.is_fp_hfa){
+            unsigned __int128 out=0;
+            if(rti.all_float&&!rti.all_double){
+                unsigned char packed[16]={0};
+                for(int li=0;li<rti.fp_leaves&&li<4;li++){ uint32_t fv=(uint32_t)cpu.v[li][0]; memcpy(packed+li*4,&fv,4); }
+                memcpy(&out,packed,16);
+            } else {
+                for(int li=0;li<rti.fp_leaves&&li<2;li++){ uint64_t dv=cpu.v[li][0]; memcpy((unsigned char*)&out+li*8,&dv,8); }
+            }
+            ctx->fp[0]=out;
+        } else {
+            ctx->fp[0]=cpu.v[0][0]|((unsigned __int128)cpu.v[0][1]<<64);
+        }
+    }
+    if(sretbuf) free(sretbuf);
+    if(getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: trampoline %s -> guest IMP %#llx done\n",selname,(unsigned long long)mi.imp);
+}
+
 static bool try_msgsend(const char*name,void*fn){
     int is_stret=strstr(name,"_stret")!=NULL;
     int is_super=strstr(name,"Super")!=NULL;
@@ -937,9 +1194,7 @@ static bool try_msgsend(const char*name,void*fn){
             cpu.x[0]=found?1:0; cpu.pc=strip_pac(cpu.x[30]); return true;
         }
         if(!strcmp(selbuf,"isKindOfClass")){
-            uint64_t want=cpu.x[2]; int found=0; uint64_t k=klass;
-            for(int hops=0;k&&hops<64;hops++){ if(k==want){found=1;break;} if(!in_regions(k,40)) break; k=rd_mem(k+8,8); }
-            cpu.x[0]=found?1:0; cpu.pc=strip_pac(cpu.x[30]); return true;
+            cpu.x[0]=tl_class_is_kind(klass,cpu.x[2])?1:0; cpu.pc=strip_pac(cpu.x[30]); return true;
         }
         if(host_super){
             void *hmeth=p_getinst_fn((void*)host_super,hsel);
@@ -1033,10 +1288,16 @@ static bool try_msgsend(const char*name,void*fn){
         if(ti.is_struct && ti.is_fp_hfa){
             if(ti.size<=16){
                 unsigned char srcb[16]={0};
-                if(ti.all_float && !ti.all_double){ memcpy(srcb,&cpu.v[fp_src],16); fp_src+=1; }
-                else { for(int k=0;k<ti.fp_leaves;k++){ uint64_t v=cpu.v[fp_src+k][0]; memcpy(srcb+k*8,&v,8); } fp_src+=ti.fp_leaves; }
-                int slots=(int)((ti.size+15)/16);
-                for(int s2=0;s2<slots&&fp_dst<8;s2++){ memcpy(&fp[fp_dst],srcb+s2*16,16); fp_dst++; }
+                if(ti.all_float && !ti.all_double){
+                    for(int k=0;k<ti.fp_leaves;k++){ uint32_t fv=(uint32_t)cpu.v[fp_src+k][0]; memcpy(srcb+k*4,&fv,4); }
+                    fp_src+=ti.fp_leaves;
+                } else { for(int k=0;k<ti.fp_leaves;k++){ uint64_t v=cpu.v[fp_src+k][0]; memcpy(srcb+k*8,&v,8); } fp_src+=ti.fp_leaves; }
+                /* SysV: one eightbyte per xmm register (low 64 bits), not packed */
+                int slots=(int)((ti.size+7)/8);
+                for(int s2=0;s2<slots&&fp_dst<8;s2++){ uint64_t eb; memcpy(&eb,srcb+s2*8,8); fp[fp_dst++]=eb; }
+                /* AppKit geometry IMPs also read the struct from the stack arg area
+                   (native codegen stores it there too) — mirror that. */
+                if(nsb+(int)ti.size<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,srcb,ti.size); nsb+=((int)ti.size+7)&~7; }
             } else {
                 /* SysV: HFA structs go in xmm registers (first two xmm slots), overflow to stack.
                    (Verified against native clang codegen for NSRect args.) */
@@ -1051,8 +1312,8 @@ static bool try_msgsend(const char*name,void*fn){
                 int slots=(int)((ti.size+15)/16); if(slots>2) slots=2;
                 if(fp_dst+slots<=8){
                     for(int s2=0;s2<slots;s2++){ memcpy(&fp[fp_dst],srcb+s2*16,16); fp_dst++; }
-                    int rem=(int)ti.size-slots*16;
-                    if(rem>0&&nsb+rem<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,srcb+slots*16,rem); nsb+=(rem+7)&~7; }
+                    /* mirror native codegen: full struct copy also on the stack */
+                    if(nsb+cpsz<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,srcb,cpsz); nsb+=(cpsz+7)&~7; }
                 } else {
                     if(nsb+cpsz<=(int)sizeof(stackbytes)){ memcpy(stackbytes+nsb,srcb,cpsz); nsb+=(cpsz+7)&~7; }
                 }
@@ -1096,6 +1357,7 @@ static bool try_msgsend(const char*name,void*fn){
     void *call_fn = (use_sret && p_objc_msgSend_stret_fn) ? (void*)p_objc_msgSend_stret_fn : fn;
     long r=tl_host_call_fp(call_fn,gp[0],gp[1],gp[2],gp[3],gp[4],gp[5],fp,fp_dst,(uint64_t*)stackbytes,(nsb+7)/8,&fpout);
     if(use_sret){
+        if(g_trace_imports){ double dv[4]={0}; for(int k=0;k<4;k++) memcpy(&dv[k],sret_tmp+k*8,8); fprintf(stderr,"tl-run: sret(%s) tmp=%g %g %g %g callfn=%p r=%#lx\n",selbuf,dv[0],dv[1],dv[2],dv[3],call_fn,r); }
         /* distribute temp-buffer result per guest (arm64/Darwin) return convention */
         if(rti0.is_fp_hfa){
             if(rti0.all_float&&!rti0.all_double){
