@@ -105,7 +105,7 @@ static const char *variadic_fixed(const char*n,int*fixed){
 }
 static pthread_mutex_t g_imports_lock = PTHREAD_MUTEX_INITIALIZER;
 static char *g_libs[32]; static int g_nlibs=0;
-#define MAX_GUEST_SYMS 16384
+#define MAX_GUEST_SYMS 200000
 typedef struct { char *name; uint64_t addr; } GuestSym;
 static GuestSym g_guest_syms[MAX_GUEST_SYMS]; static int g_nguest_syms=0;
 static uint64_t guest_sym_lookup(const char *name){
@@ -114,7 +114,7 @@ static uint64_t guest_sym_lookup(const char *name){
 }
 static void guest_sym_add(const char *name,uint64_t addr){
     if(!addr||g_nguest_syms>=MAX_GUEST_SYMS) return;
-    if(guest_sym_lookup(name)) return;
+    /* no dedup scan (O(n^2) at load); lookup is first-match, dyld load order */
     g_guest_syms[g_nguest_syms].name=strdup(name);
     g_guest_syms[g_nguest_syms].addr=addr;
     g_nguest_syms++;
@@ -843,6 +843,11 @@ static void host_call_dispatch(const char*name,void*fn){
         }
         cpu.x[0]=found; cpu.pc=strip_pac(cpu.x[30]); return;
     }
+    if(!strcmp(name,"mmap")){
+        long r=tl_host_call(fn,cpu.x[0],cpu.x[1],cpu.x[2],cpu.x[3],cpu.x[4],cpu.x[5],NULL,0);
+        if(r!=(long)-1 && r>0) add_region((uint64_t)r,(uint64_t)r+cpu.x[1]);
+        cpu.x[0]=(uint64_t)r; cpu.pc=strip_pac(cpu.x[30]); return;
+    }
     if(!strcmp(name,"atexit")){ atexit_push(cpu.x[0],0,0); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"__cxa_atexit")){ atexit_push(cpu.x[0],cpu.x[1],cpu.x[2]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
     if(!strcmp(name,"__cxa_finalize")){ drain_atexit_filtered(cpu.x[0]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
@@ -1124,7 +1129,7 @@ static int run_interp(void){
         if((insn&0x1FE00000)==0x0B200000){
             int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1;
             int rm=(insn>>16)&31, opt=(insn>>13)&7, amt=(insn>>10)&7, rn=(insn>>5)&31, rd=insn&31;
-            uint64_t raw=cpu.x[rm]; uint64_t b=0;
+            uint64_t raw= rm==31?0:cpu.x[rm]; uint64_t b=0;
             switch(opt){
                 case 0: b=raw&0xFF; break; case 1: b=raw&0xFFFF; break; case 2: b=raw&0xFFFFFFFFULL; break; case 3: b=raw; break;
                 case 4: b=sext(raw&0xFF,8); break; case 5: b=sext(raw&0xFFFF,16); break; case 6: b=sext(raw&0xFFFFFFFFULL,32); break; case 7: b=raw; break;
@@ -1693,7 +1698,7 @@ static int run_interp(void){
                 uint32_t imm12=(insn>>10)&0xFFF; addr=base+((uint64_t)imm12<<size);
             } else if(is_reg){
                 int rm=(insn>>16)&31, opt=(insn>>13)&7, S=(insn>>12)&1;
-                uint64_t rv=cpu.x[rm];
+                uint64_t rv= rm==31?0:cpu.x[rm];
                 switch(opt){ case 2: rv=(uint32_t)rv; break; case 3: break; case 6: break; case 7: rv=(uint64_t)(int64_t)(int32_t)rv; break; case 0: case 4: goto undef; default: break; }
                 addr=base+(rv<<(S?size:0));
             } else {
@@ -2168,6 +2173,7 @@ static void load_guest_deps(const char*exec_path){
         if(seen) continue;
         if(nloaded<128) loaded[nloaded++]=strdup(install);
         char *cand=find_guest_lib(install,queue[qi].loader_dir,exec_dir,root);
+        if(cand){ char rp[4096]; if(realpath(cand,rp)){ free(cand); cand=strdup(rp); } }
         if(getenv("TL_DEBUG_INITS")) fprintf(stderr,"DEBUG dep install=%s cand=%s\n",install,cand?cand:"(null)");
         if(!cand) continue;
         seen=0; for(int i=0;i<nloaded;i++) if(!strcmp(loaded[i],cand)) seen=1;
