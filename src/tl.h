@@ -78,6 +78,8 @@ extern int g_nguest_syms;
 uint64_t guest_sym_lookup(const char *name);
 void guest_sym_add(const char *name,uint64_t addr);
 void* resolve_symbol(const char *sym);
+void guest_class_register(uint64_t klass);
+void guest_category_register(uint64_t cat);
 const char* import_name_for_pc(uint64_t pc);
 void host_call_dispatch(const char*name,void*fn);
 int64_t run_guest_fn2(uint64_t fn,uint64_t a0,uint64_t a1);

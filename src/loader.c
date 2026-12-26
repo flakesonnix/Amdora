@@ -430,6 +430,19 @@ static int dep_phase2(LoaderSnap*ds){
     int ok=(apply_image_binds()==0);
     if(ok) scan_tlv_image();
     if(ok){
+        for(int si=0;si<g_nsections;si++){
+            struct section_64 *sec=g_sections[si];
+            if(!strcmp(sec->sectname,"__objc_catlist")){
+                uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_category_register(arr[i]);
+            }
+            if(!strcmp(sec->sectname,"__objc_classlist")){
+                uint64_t *arr=(uint64_t*)(uintptr_t)(sec->addr+g_slide);
+                for(uint64_t i=0;i<sec->size/8;i++) if(arr[i]) guest_class_register(arr[i]);
+            }
+        }
+    }
+    if(ok){
         ds->ninits=0;
         if(g_routines_init_pref && ds->ninits<256) ds->inits[ds->ninits++]=g_routines_init_pref;
         for(int si=0;si<g_nsections;si++){
