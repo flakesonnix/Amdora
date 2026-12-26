@@ -549,7 +549,7 @@ static void sv_s(int r,float f){ uint32_t b; memcpy(&b,&f,4); cpu.v[r][0]=b; cpu
 static void sv_d(int r,double d){ memcpy(&cpu.v[r][0],&d,8); cpu.v[r][1]=0; }
 static uint64_t fp_to_int(double v,int sf,int unsig,int rmode){
     if(isnan(v)) return 0;
-    double rv = rmode==0?nearbyint(v):rmode==1?ceil(v):rmode==2?floor(v):trunc(v);
+    double rv = rmode==0?nearbyint(v):rmode==1?ceil(v):rmode==2?floor(v):rmode==4?round(v):trunc(v);
     if(unsig){
         if(sf){ if(rv>=18446744073709551616.0) return ~0ULL; if(rv<=0) return 0; return (uint64_t)rv; }
         if(rv>=4294967296.0) return 0xFFFFFFFFULL; if(rv<=0) return 0; return (uint32_t)rv;
@@ -792,6 +792,34 @@ static int run_interp(void){
             int Q=(insn>>30)&1, U=(insn>>29)&1, size=(insn>>22)&3;
             int rm=(insn>>16)&31, opc=(insn>>11)&31, rn=(insn>>5)&31, rd=insn&31;
             int total=Q?16:8, esz=1<<size, n=total/esz;
+            if(opc>=24){
+                /* FP three-same: op26 FADD/FSUB, op27 FMULX/FMUL, op31 FDIV(U), op30 FMAX/FMIN, op24 FMAXNM/FMINNM; b23 = sub/min flag, bit22 = type */
+                int typebit=size&1, b23=(size>>1)&1, fop=-1;
+                if(opc==26) fop=b23?1:0;
+                else if(opc==27) fop=U?2:8;
+                else if(opc==31&&U) fop=3;
+                else if(opc==30&&!U) fop=b23?5:4;
+                else if(opc==24&&!U) fop=b23?7:6;
+                else goto undef;
+                int fesz=typebit?8:4, fn=total/fesz;
+                unsigned __int128 a=get_v128(rn), b=get_v128(rm), r=0;
+                for(int i=0;i<fn;i++){
+                    double av,bv,res;
+                    if(fesz==4){ uint32_t x=(uint32_t)get_elem(a,i,4),y=(uint32_t)get_elem(b,i,4); float fa,fb; memcpy(&fa,&x,4); memcpy(&fb,&y,4); av=fa; bv=fb; }
+                    else { uint64_t x=get_elem(a,i,8),y=get_elem(b,i,8); memcpy(&av,&x,8); memcpy(&bv,&y,8); }
+                    switch(fop){
+                        case 0: res=av+bv; break; case 1: res=av-bv; break;
+                        case 2: case 8: res=av*bv; break; case 3: res=av/bv; break;
+                        case 4: res=(isnan(av)||isnan(bv))?NAN:fmax(av,bv); break;
+                        case 5: res=(isnan(av)||isnan(bv))?NAN:fmin(av,bv); break;
+                        case 6: res=isnan(av)?bv:isnan(bv)?av:fmax(av,bv); break;
+                        default: res=isnan(av)?bv:isnan(bv)?av:fmin(av,bv); break;
+                    }
+                    if(fesz==4){ float fr=(float)res; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                    else { uint64_t xb; memcpy(&xb,&res,8); r=set_elem(r,i,8,xb); }
+                }
+                set_v128(rd,r); cpu.pc=next; continue;
+            }
             if(opc==3){
                 unsigned __int128 a=get_v128(rn), b=get_v128(rm), old=get_v128(rd), r=0;
                 unsigned __int128 mask = Q?~(unsigned __int128)0:0xFFFFFFFFFFFFFFFFULL;
@@ -805,7 +833,7 @@ static int run_interp(void){
                 if(U&&size==3) r=(old&~a)|(b&a);
                 set_v128(rd,r&mask); cpu.pc=next; continue;
             }
-            if(opc==16||opc==17||opc==6||opc==7||opc==12||opc==13||opc==18||opc==19){
+            if(opc==16||opc==17||opc==6||opc==7||opc==12||opc==13||opc==18||opc==19||opc==8||opc==9||opc==10){
                 unsigned __int128 a=get_v128(rn), b=get_v128(rm), old=get_v128(rd), r=old;
                 int bits=esz*8;
                 for(int i=0;i<n;i++){
@@ -817,6 +845,26 @@ static int run_interp(void){
                     else if(opc==7) res= U? (av>=bv?em:0):(((int64_t)sext(av,bits))>=((int64_t)sext(bv,bits))?em:0);
                     else if(opc==12) res= U? (av>bv?av:bv):(((int64_t)sext(av,bits))>((int64_t)sext(bv,bits))?av:bv);
                     else if(opc==13) res= U? (av<bv?av:bv):(((int64_t)sext(av,bits))<((int64_t)sext(bv,bits))?av:bv);
+                    else if(opc==8||opc==9||opc==10){
+                        int64_t amt=(int64_t)sext(bv,bits);
+                        if(opc==9){
+                            /* SQSHL/UQSHL saturating */
+                            __int128 sv = U? (__int128)av : (__int128)sext(av,bits);
+                            __int128 rv;
+                            if(amt>=0){ rv = sv<<amt; }
+                            else { int s=(int)(-amt); if(s>=127) rv = sv<0?-1:0; else { __int128 rr = sv + ((__int128)1<<(s-1)); rv = U? (__int128)((unsigned __int128)rr>>s) : (rr>>s); } }
+                            if(U){ unsigned __int128 mx = bits>=64? ~(unsigned __int128)0 : (((unsigned __int128)1<<bits)-1); res = rv<0?0:(uint64_t)(rv>(__int128)mx?mx:rv); }
+                            else { __int128 mx = (__int128)(((unsigned __int128)1<<(bits-1))-1); __int128 mn = -mx-1; if(bits>=64){ mx=INT64_MAX; mn=INT64_MIN; } res=(uint64_t)(rv>mx?mx:rv<mn?mn:rv); }
+                        } else if(opc==10){
+                            /* SRSHL/URSHL rounding */
+                            if(amt>=0){ int s=(int)amt; if(s==0) res=av; else if(U){ res=(av+((s>=64)?0:(1ULL<<(s-1<63?s-1:63))))>>(s>=64?63:s); if(s>=64)res=0; } else { __int128 sv=(__int128)sext(av,bits); sv += (s<127? (__int128)(((unsigned __int128)1<<(s-1))) : 0); res=(uint64_t)(s>=127?(sv<0?-1:0):(sv>>s)); } }
+                            else { int s=(int)(-amt); res= U? (av<< (s>=bits?0:s)) : (uint64_t)(((int64_t)sext(av,bits))<< (s>=bits?0:s)); if(s>=bits) res=0; if(!U&&s>=bits) res=(uint64_t)sext(av,bits)<0?~0ULL:0; }
+                        } else {
+                            /* SSHL/USHL plain */
+                            if(amt>=0){ int s=(int)amt; res= U? (s>=bits?0:av<<s) : (uint64_t)(((int64_t)sext(av,bits))<<(s>=bits?0:s)); if(s>=bits&&!U) res=0; }
+                            else { int s=(int)(-amt); if(s>=bits) res= U?0:(((int64_t)sext(av,bits))<0?~0ULL:0); else res= U? (av>>s) : (uint64_t)(((int64_t)sext(av,bits))>>s); }
+                        }
+                    }
                     else if(opc==19) res=av*bv;
                     else if(opc==18){ uint64_t prod=0; if(bits<=32) prod=(uint64_t)((uint32_t)av*(uint32_t)bv); else prod=av*bv; res= U?(ov-prod):(ov+prod); }
                     r=set_elem(r,i,esz,res);
@@ -827,9 +875,89 @@ static int run_interp(void){
             }
             goto undef;
         }
-        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&1)==0){
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&3)==0){
+            /* ASIMD three-different (long) ops: dest always 128-bit, source esize = 1<<size */
+            int Q=(insn>>30)&1, U=(insn>>29)&1, size=(insn>>22)&3;
+            int rm=(insn>>16)&31, opc4=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
+            int sesz=1<<size; if(sesz>=8) goto undef;
+            if(!(opc4==0||opc4==2||opc4==5||opc4==8||opc4==10||opc4==12)) goto undef;
+            int desz=sesz*2, dn=16/desz, off=Q?dn:0;
+            unsigned __int128 a=get_v128(rn), b=get_v128(rm), old=get_v128(rd), r=old;
+            for(int i=0;i<dn;i++){
+                uint64_t av=get_elem(a,off+i,sesz), bv=get_elem(b,off+i,sesz), ov=get_elem(old,i,desz);
+                __int128 sa = U? (__int128)av : (__int128)sext(av,sesz*8);
+                __int128 sb = U? (__int128)bv : (__int128)sext(bv,sesz*8);
+                __int128 rr=0;
+                if(opc4==0) rr=sa+sb;
+                else if(opc4==2) rr=sa-sb;
+                else if(opc4==12) rr=sa*sb;
+                else if(opc4==5){ __int128 d=sa-sb; if(d<0)d=-d; rr=(__int128)ov+d; }
+                else if(opc4==8) rr=(__int128)ov+sa*sb;
+                else rr=(__int128)ov-sa*sb;
+                r=set_elem(r,i,desz,(uint64_t)rr);
+            }
+            set_v128(rd,r); cpu.pc=next; continue;
+        }
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&3)==2){
             int Q=(insn>>30)&1, U=(insn>>29)&1, size=(insn>>22)&3;
             int f1716=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            { /* FP one-source: FABS/FNEG/FSQRT (bits15-11==31), FRINTN (==17) */
+                int opc11=(insn>>11)&31;
+                if(opc11==31 && (f1716==0||f1716==1)){
+                    int isd=size&1, fesz=isd?8:4, fn=(Q?16:8)/fesz;
+                    unsigned __int128 a=get_v128(rn), r=0;
+                    for(int i=0;i<fn;i++){
+                        double av,res;
+                        if(fesz==4){ uint32_t x=(uint32_t)get_elem(a,i,4); float fa; memcpy(&fa,&x,4); av=fa; }
+                        else { uint64_t x=get_elem(a,i,8); memcpy(&av,&x,8); }
+                        res = f1716==1? sqrt(av) : (U? -av : fabs(av));
+                        if(fesz==4){ float fr=(float)res; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                        else { uint64_t xb; memcpy(&xb,&res,8); r=set_elem(r,i,8,xb); }
+                    }
+                    set_v128(rd,r); cpu.pc=next; continue;
+                }
+                if(f1716==1 && (opc11==27||opc11==21||opc11==23||opc11==25||opc11==17||opc11==19)){
+                    int isd=size&1, b23=(size>>1)&1, fesz=isd?8:4, fn=(Q?16:8)/fesz;
+                    unsigned __int128 a=get_v128(rn), r=0;
+                    for(int i=0;i<fn;i++){
+                        if(opc11==27){ /* SCVTF/UCVTF vector */
+                            uint64_t iv=get_elem(a,i,fesz);
+                            double v= U? ldexp((double)iv,0) : ldexp((double)(int64_t)sext(iv,fesz*8),0);
+                            if(fesz==4){ float fr=(float)v; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                            else { uint64_t xb; memcpy(&xb,&v,8); r=set_elem(r,i,8,xb); }
+                        } else {
+                            double av;
+                            if(fesz==4){ uint32_t x=(uint32_t)get_elem(a,i,4); float fa; memcpy(&fa,&x,4); av=fa; }
+                            else { uint64_t x=get_elem(a,i,8); memcpy(&av,&x,8); }
+                            if(opc11==17||opc11==19){ /* FRINT */
+                                double res;
+                                if(opc11==17) res= U? (b23? nearbyint(av) : round(av)) : (b23? ceil(av) : nearbyint(av));
+                                else res= U? nearbyint(av) : (b23? trunc(av) : floor(av));
+                                if(fesz==4){ float fr=(float)res; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                                else { uint64_t xb; memcpy(&xb,&res,8); r=set_elem(r,i,8,xb); }
+                            } else { /* FCVT to int vector */
+                                int rmode = opc11==21? (b23?1:0) : opc11==23? (b23?3:2) : 4;
+                                uint64_t res=fp_to_int(av,fesz==8,U,rmode);
+                                r=set_elem(r,i,fesz,res);
+                            }
+                        }
+                    }
+                    set_v128(rd,r); cpu.pc=next; continue;
+                }
+                if(opc11==17 && f1716==1 && !U){
+                    int isd=size&1, fesz=isd?8:4, fn=(Q?16:8)/fesz;
+                    unsigned __int128 a=get_v128(rn), r=0;
+                    for(int i=0;i<fn;i++){
+                        double av,res;
+                        if(fesz==4){ uint32_t x=(uint32_t)get_elem(a,i,4); float fa; memcpy(&fa,&x,4); av=fa; }
+                        else { uint64_t x=get_elem(a,i,8); memcpy(&av,&x,8); }
+                        res=nearbyint(av);
+                        if(fesz==4){ float fr=(float)res; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                        else { uint64_t xb; memcpy(&xb,&res,8); r=set_elem(r,i,8,xb); }
+                    }
+                    set_v128(rd,r); cpu.pc=next; continue;
+                }
+            }
             int total=Q?16:8, esz=1<<size, n=total/esz;
             if(f1716==0){
                 /* one-source: bits15-12 opcode */
@@ -882,6 +1010,15 @@ static int run_interp(void){
             } else goto undef;
             set_v128(rd,r); cpu.pc=next; continue;
         }
+        if(((insn>>24)&0x1F)==0x1E && ((insn>>21)&1)==0 && ((insn>>10)&63)==1){
+            /* scalar INS: mov s/d, v[ lane ] */
+            int imm5=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            int p=0; while(p<5 && !((imm5>>p)&1)) p++;
+            if(p>3) goto undef;
+            int esz=1<<p, idx=imm5>>(p+1);
+            uint64_t val=get_elem(get_v128(rn),idx,esz);
+            set_v128(rd,set_elem(0,0,esz,val)); cpu.pc=next; continue;
+        }
         if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==0 && ((insn>>10)&1)){
             /* copy: DUP GP / INS GP / SMOV / UMOV */
             int Q=(insn>>30)&1, imm5=(insn>>16)&31, sub=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
@@ -904,15 +1041,92 @@ static int run_interp(void){
             }
             goto undef;
         }
-        if(((insn>>24)&0x1F)==0x0F && ((insn>>10)&1)){
-            /* ASIMD modified immediate: MOVI/MVNI byte (cmode 1110/1111) */
+        if(((insn>>24)&0x1F)==0x0F && ((insn>>19)&0x1F)!=0 && ((insn>>10)&1)){
+            /* ASIMD shift by immediate */
+            int Q=(insn>>30)&1, U=(insn>>29)&1, immh=(insn>>19)&15, immb=(insn>>16)&7, opc=(insn>>11)&31;
+            int rn=(insn>>5)&31, rd=insn&31;
+            int V=(immh<<3)|immb;
+            int ebits= immh&8?64:immh&4?32:immh&2?16:immh&1?8:0;
+            if(!ebits) goto undef;
+            int esz=ebits/8, total=Q?16:8, n=total/esz;
+            unsigned __int128 a=get_v128(rn), r=0;
+            if(opc==10){ /* SHL */
+                int s=V-ebits; if(s<0||s>=ebits) goto undef;
+                for(int i=0;i<n;i++) r=set_elem(r,i,esz,get_elem(a,i,esz)<<s);
+            } else if(opc==0||opc==4){ /* SSHR/USHR, SRSHR/URSHR */
+                int s=2*ebits-V; if(s<1||s>ebits) goto undef;
+                for(int i=0;i<n;i++){
+                    uint64_t av=get_elem(a,i,esz); uint64_t res=0;
+                    if(U){
+                        unsigned __int128 v=av; if(opc==4&&s>=1&&s<=64) v+=(unsigned __int128)1<<(s-1);
+                        res= s>=64?0:(uint64_t)(v>>s);
+                    } else {
+                        __int128 sv=(__int128)sext(av,ebits); if(opc==4&&s>=1) sv+=((__int128)1<<(s-1));
+                        res=(uint64_t)(s>=127?(sv<0?-1:0):(sv>>s));
+                    }
+                    r=set_elem(r,i,esz,res);
+                }
+            } else if(opc==14||opc==12){ /* SQSHL/UQSHL (14), SQSHLU (12,U) saturating left */
+                int s=V-ebits; if(s<0||s>=ebits) goto undef;
+                for(int i=0;i<n;i++){
+                    uint64_t av=get_elem(a,i,esz); uint64_t res=0;
+                    if(opc==12){
+                        __int128 sv=(__int128)sext(av,ebits)<<s;
+                        unsigned __int128 mx= ebits>=64?~(unsigned __int128)0:(((unsigned __int128)1<<ebits)-1);
+                        res=(uint64_t)(sv<0?0:sv>(__int128)mx?(uint64_t)mx:(uint64_t)sv);
+                    } else if(U){
+                        unsigned __int128 v=(unsigned __int128)av<<s;
+                        unsigned __int128 mx= ebits>=64?~(unsigned __int128)0:(((unsigned __int128)1<<ebits)-1);
+                        res=(uint64_t)(v>mx?mx:v);
+                    } else {
+                        __int128 sv=(__int128)sext(av,ebits)<<s;
+                        __int128 mx= ebits>=64?INT64_MAX:((__int128)1<<(ebits-1))-1;
+                        __int128 mn= ebits>=64?INT64_MIN:-mx-1;
+                        res=(uint64_t)(sv>mx?mx:sv<mn?mn:sv);
+                    }
+                    r=set_elem(r,i,esz,res);
+                }
+            } else if(opc==28){ /* SCVTF/UCVTF fixed-point */
+                int fbits=2*ebits-V;
+                if(ebits!=32&&ebits!=64) goto undef;
+                for(int i=0;i<n;i++){
+                    uint64_t av=get_elem(a,i,esz);
+                    double v= U? ldexp((double)av,-fbits) : ldexp((double)(int64_t)sext(av,ebits),-fbits);
+                    if(ebits==32){ float fr=(float)v; uint32_t xb; memcpy(&xb,&fr,4); r=set_elem(r,i,4,xb); }
+                    else { uint64_t xb; memcpy(&xb,&v,8); r=set_elem(r,i,8,xb); }
+                }
+            } else if(opc==31){ /* FCVTZS/FCVTZU fixed-point */
+                int fbits=2*ebits-V;
+                if(ebits!=32&&ebits!=64) goto undef;
+                for(int i=0;i<n;i++){
+                    double fv;
+                    if(ebits==32){ uint32_t x=(uint32_t)get_elem(a,i,4); float fa; memcpy(&fa,&x,4); fv=fa; }
+                    else { uint64_t x=get_elem(a,i,8); memcpy(&fv,&x,8); }
+                    double v=ldexp(fv,fbits);
+                    uint64_t res=fp_to_int(v,ebits==64,U,3);
+                    r=set_elem(r,i,esz,res);
+                }
+            } else goto undef;
+            set_v128(rd,r); cpu.pc=next; continue;
+        }
+        if(((insn>>24)&0x1F)==0x0F && ((insn>>19)&0x1F)==0 && ((insn>>10)&1)){
+            /* ASIMD modified immediate MOVI/MVNI */
             int Q=(insn>>30)&1, op=(insn>>29)&1, cmode=(insn>>12)&15, rd=insn&31;
             uint32_t imm8=(((insn>>16)&7)<<5)|((insn>>5)&31);
-            if(cmode==14 && !op){ unsigned __int128 r=0; int total=Q?16:8; for(int i=0;i<total;i++) r|= (unsigned __int128)(imm8&0xFF)<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
+            unsigned __int128 r=0; int total=Q?16:8;
+            if(cmode==14 && !op){ for(int i=0;i<total;i++) r|= (unsigned __int128)(imm8&0xFF)<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
             if(cmode==14 && op){ /* MOVI .1d/.2d: imm8 zero-extended per 64-bit lane */
-                unsigned __int128 r=0; r|= (unsigned __int128)(uint8_t)imm8; if(Q) r|= (unsigned __int128)(uint8_t)imm8<<64; set_v128(rd,r); cpu.pc=next; continue; }
-            if(cmode==15 && op){ goto undef; }
-            goto undef;
+                r|= (unsigned __int128)(uint8_t)imm8; if(Q) r|= (unsigned __int128)(uint8_t)imm8<<64; set_v128(rd,r); cpu.pc=next; continue; }
+            if(cmode==15 && op){ for(int i=0;i<total;i++) r|= (unsigned __int128)(uint8_t)~imm8<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
+            { int lane=0, sh=0;
+              if(cmode==0){lane=4;sh=0;} else if(cmode==2){lane=4;sh=8;} else if(cmode==4){lane=4;sh=16;} else if(cmode==6){lane=4;sh=24;}
+              else if(cmode==8){lane=2;sh=0;} else if(cmode==10){lane=2;sh=8;}
+              else goto undef;
+              uint64_t lv=((uint64_t)(uint8_t)imm8)<<sh;
+              uint64_t lmask= lane>=8?~0ULL:((1ULL<<(lane*8))-1);
+              if(op) lv=~lv&lmask;
+              for(int i=0;i<total/lane;i++) r=set_elem(r,i,lane,lv);
+              set_v128(rd,r); cpu.pc=next; continue; }
         }
         /* FMOV (scalar) GPR <-> SIMD */
         if((insn&0x7F000000)==0x1E000000 && ((insn>>21)&1)){
