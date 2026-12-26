@@ -22,8 +22,8 @@
 //!   `decode_dispatch`, which chains every interpreter slice in
 //!   `interp.c` order (plus the C blocks no slice ported: integer
 //!   CCMP/CSEL, EXTR, NEON one-source integer rows).
-//! - `host_call.s` is still assembled by build.rs and linked in;
-//!   its three gates need no glue.
+//! - the x86_64 SysV gates (`tl_host_call`, `tl_host_call_fp`,
+//!   `tl_imp_trampoline`) are `global_asm!` in slices 92 and 87.
 //!
 //! Known split-brain leftovers (link-correct, runtime approximation):
 //! fault-guard state per slice other than s52/s61/s62 (hence
@@ -800,6 +800,19 @@ pub extern "C" fn tl_proxy_forwardInvocation(
 pub extern "C" fn __tlv_bootstrap(desc: *mut c_void) -> *mut c_void {
     crate::s70::tl_tlv_bootstrap_host(desc)
 }
+
+extern "C" {
+    fn tl_imp_trampoline();
+}
+
+/// Keep `_tl_imp_trampoline` (global_asm, slice 87) from being
+/// dead-stripped: mirror-class IMP registration (slice 83) takes
+/// its address at runtime for guest-defined methods handed to
+/// AppKit. The only current Rust reference is in slice 83's
+/// registration helper, which the linker may GC until the guest
+/// msgsend branch is wired; this root keeps the asm atom alive.
+#[used]
+static TL_IMP_TRAMPOLINE_ROOT: unsafe extern "C" fn() = tl_imp_trampoline;
 
 // =====================================================================
 // Interpreter: C run_interp() + decode dispatch

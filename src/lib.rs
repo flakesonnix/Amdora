@@ -276,6 +276,9 @@ pub mod s90;
 #[path = "../rust-port/91-objc-rt-init.rs"]
 pub mod s91;
 
+#[path = "../rust-port/92-host-gate-asm.rs"]
+pub mod s92;
+
 #[path = "../rust-port/93-main-cli.rs"]
 pub mod s93;
 

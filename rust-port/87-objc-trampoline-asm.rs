@@ -646,7 +646,7 @@ _tl_imp_trampoline:
 /// Emit `_tl_imp_trampoline` (Mach-O spelling of the Rust extern
 /// below) into `__TEXT,__text`. `call _tl_trampoline_handler`
 /// resolves against the handler slice's definition (TODO 1).
-#[cfg(any())] // disabled: tl_imp_trampoline is assembled from src/host_call.s by build.rs
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
 std::arch::global_asm!(
     r##".section __TEXT,__text
 .globl _tl_imp_trampoline

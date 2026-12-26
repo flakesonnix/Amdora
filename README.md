@@ -2,7 +2,7 @@
 
 Run **Apple Silicon (arm64) Mach-O CLI binaries on an Intel x86_64 Mac** — the inverse of Rosetta 2.
 
-`tl` is a user-mode Mach-O loader + AArch64 interpreter written in C:
+`tl` is a user-mode Mach-O loader + AArch64 interpreter written in Rust (std-only, no crates):
 
 1. Parses thin/fat arm64 Mach-O (segments, sections, `LC_MAIN` / `LC_THREAD` entry).
 2. Maps guest segments into a slid reservation (never clobbers the host image at `0x100000000`).
@@ -40,10 +40,11 @@ flat against the host's x86_64 libraries); libSystem-only tools work today.
 
 ## Build & test
 
-Requires macOS + Xcode Command Line Tools on an Intel Mac (host tool is built `-arch x86_64`).
+Requires macOS + Xcode Command Line Tools on an Intel Mac (host tool is built `x86_64`), plus Rust (`cargo`, e.g. via [rustup](https://rustup.rs)) in `PATH`.
 
 ```sh
-make            # builds ./tl, ./tl-run, ./tl-info, ./tl-list-imports
+autoreconf -fi && ./configure   # once, if generated files are absent
+make            # builds ./tl, ./tl-run, ./tl-info, ./tl-list-imports (via Cargo)
 make test       # cross-compiles arm64 test guests and runs them under tl
 ```
 
@@ -90,21 +91,24 @@ Not yet working: Node.js arm64 bottle (loads and binds, crashes during startup i
 Works: `.app` bundles (executable resolved from `Contents/Info.plist`, XML or binary plist) — including AppKit apps that use only host classes: frameworks in `LC_LOAD_DYLIB` are dlopened (x86_64 slices), classrefs bind to real host classes, and `objc_msgSend` is marshaled by signature (canonical selectors, GP/FP/struct args, FP returns). Verified end-to-end: `make app && ./tl-run build/MiniApp.app` opens a window with a label (see `apps/MiniApp/`).
 Works: arm64 CLI binaries using libc/POSIX — stdio (`printf` family incl. integer `%d/%s/%x` variadics), `malloc` family, string/memory functions, files via host calls, `write`-based and raw `svc #0x80` nostdlib guests (`LC_UNIXTHREAD` `_start` with the dyld stack layout), and guest threads (`pthread_create/join/detach/self/equal/exit` run on real host threads with per-thread guest stacks; mutexes/condvars operate on guest memory via the host functions). Fat binaries: the arm64 slice is selected.
 
-Not yet: GUI apps that define their own Objective-C classes (guest IMPs cannot be called by host code yet — messages to guest-defined objects return nil), Swift runtime code, Metal/custom-drawn views, half-precision arithmetic, narrowing shifts, GCD/libdispatch blocks, `pthread_attr` contents (attributes are ignored; host defaults used), TLS destructor callbacks, struct-by-value arguments in host calls, FP arguments in host calls other than the known libm functions and `printf`-family float conversions, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
+Not yet: Swift runtime code, Metal/custom-drawn views, half-precision arithmetic, narrowing shifts, GCD/libdispatch blocks, `pthread_attr` contents (attributes are ignored; host defaults used), TLS destructor callbacks, struct-by-value arguments in host calls, FP arguments in host calls other than the known libm functions and `printf`-family float conversions, arm64e authenticated pointers (PAC is stripped/no-oped in `strip` mode), and binaries that depend on a full crt1/dyld runtime beyond `LC_MAIN` register entry.
 
 Unsupported instructions and bad addresses fail loudly on stderr with guest PC and exit 126/139 instead of silently misbehaving.
 
 ## Layout
 
 ```
-src/tl.c          loader + interpreter + host-call marshaling (single file by design for v1)
-src/host_call.s   SysV call gate (register/stack marshaling, rax=0 for variadics)
-src/macho.h       Agent-01 header-only Mach-O parser (spec artifact)
-src/vm.h          Agent-05 VM mapping API (spec artifact)
-src/trampoline.h  Agent-07 trampoline design (spec artifact)
-tests-src/        arm64 guest test programs (hello, fib, args, malloc_test)
+Cargo.toml        Rust package (std-only; binary `tl`, library `amdora_tl`)
+src/lib.rs        crate root, includes the slice modules
+src/glue.rs       integration glue: canonical CPU/globals, C-ABI shims, decode dispatch
+src/main.rs       binary entry (argv → tl_main_c)
+rust-port/NN-*.rs the ported slices (interp 01–35, loader 36–50, memory 51–58,
+                  hostcall 59–78, ObjC 79–91, asm gates 87/92, main 93–94, types/FFI 95–99)
+rust-port/92-*.rs + 87-*.rs  x86_64 SysV host-call gates as global_asm (tl_host_call,
+                  tl_host_call_fp, tl_imp_trampoline)
+tests-src/        arm64 guest test programs (hello, fib, args, malloc_test, ...)
 agents/           design docs from the 20 parallel design agents (01–20)
-Makefile          host build + arm64 guest cross-build + smoke tests
+Makefile.am       Automake wrapper delegating the default build to Cargo
 ```
 
 The `agents/` documents are the design record: Mach-O/dyld formats, decoder tables, CPU state, exceptions, libSystem tiering, threads/signals, arm64e/PAC, FP/NEON plan, GUI limits, prior art (Rosetta/QEMU/Unicorn/Darling), build system, and the interpreter→block-cache→JIT roadmap.

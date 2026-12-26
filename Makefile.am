@@ -1,9 +1,9 @@
 AM_CFLAGS = -O2 -g -Wall -Wextra -Wno-unused-parameter -arch x86_64 -isysroot $(SDK)
 
-# Default build is the Rust port (Cargo workspace at the repo root; the
-# interpreter/loader/hostcall slices live in rust-port/*.rs, assembled by
-# src/lib.rs). The C sources in src/*.c remain in-tree as the reference
-# oracle but are no longer compiled by default.
+# Default (and only) build is the Rust port: Automake delegates to
+# Cargo (see Cargo.toml / src/lib.rs / src/glue.rs). The former C
+# implementation was removed after parity was verified against it
+# (make check + byte-identical guest stdout/exit codes).
 .PHONY: cargo-build FORCE
 
 all-local: cargo-build tl-run tl-info tl-list-imports

@@ -9,6 +9,7 @@ class Amdora < Formula
   # arm64 binaries run directly and Amdora is unnecessary.
   depends_on arch: :x86_64
   depends_on :macos
+  depends_on "rust" => :build
 
   def install
     system "make", "all"

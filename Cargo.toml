@@ -4,14 +4,14 @@ version = "0.5.0"
 edition = "2021"
 description = "Translator for arm64 Mach-O guests on x86_64 macOS"
 publish = false
-build = "build.rs"
 
 # Deliberately no [dependencies]: the port is std-only.
 # Host target pinned in .cargo/config.toml (x86_64-apple-darwin):
-# host_call.s is x86_64 SysV asm calling host libSystem — the
-# translator itself must be an x86_64 binary even on Apple Silicon.
-# C sources in src/*.c remain in-tree as the oracle/reference;
-# the default build is Rust (see Makefile.am cargo-build).
+# the x86_64 SysV asm gates (global_asm in rust-port/87+92) call host
+# libSystem — the translator itself must be an x86_64 binary even on
+# Apple Silicon.
+# The C implementation was removed after the Rust port reached
+# parity (make check + guest stdout/exit diffs vs the C binary).
 
 [lib]
 name = "amdora_tl"
