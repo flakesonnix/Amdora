@@ -1,0 +1,1052 @@
+/*
+ * tl - Translation Layer: run Apple Silicon (arm64) Mach-O CLI binaries on Intel x86_64 macOS.
+ *
+ * Inverse Rosetta: a user-mode Mach-O loader + AArch64 interpreter.
+ *  - loads thin/fat arm64 Mach-O at a slid virtual address (host process keeps its own image)
+ *  - applies chained fixups / classic dyld binds, resolving imports against the HOST
+ *    (x86_64 slice of) libSystem via dlopen/dlsym
+ *  - interprets a practical subset of AArch64 (int + branches + load/store)
+ *  - when guest PC reaches a host function pointer, marshals AAPCS64/Darwin args to SysV x86_64
+ *    and calls it natively, resumes at LR
+ *
+ * Honest v1 scope: CLI/console binaries using libc/POSIX. No GUI .app, no ObjC/Swift runtime,
+ * no FP/NEON guest code yet (traps loudly), no guest threads. See README.md / agents/.
+ */
+#define _GNU_SOURCE 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <ctype.h>
+#include <errno.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <mach-o/loader.h>
+#include <mach-o/fat.h>
+#include <mach-o/nlist.h>
+#include <mach-o/fixup-chains.h>
+#include <libkern/OSByteOrder.h>
+#include <sys/mman.h>
+#include <libgen.h>
+
+extern long tl_host_call(void *fn, long a0,long a1,long a2,long a3,long a4,long a5,
+                         uint64_t *stack_args, long n_stack);
+extern char **environ;
+
+/* ---------------- utilities ---------------- */
+static bool g_trace=false, g_trace_imports=false;
+static uint64_t g_max_steps=0;
+static uint64_t align_up(uint64_t v,uint64_t a){ return (v+a-1)&~(a-1); }
+static int64_t sext(uint64_t v,int bits){ if(bits>=64) return (int64_t)v; uint64_t m=1ULL<<(bits-1); return (int64_t)((v^m)-m); }
+
+static sigjmp_buf g_fault_jb; static volatile sig_atomic_t g_fault_armed=0;
+static uint64_t g_fault_addr=0;
+static void fault_handler(int sig,siginfo_t*info,void*ctx){
+    (void)ctx; if(g_fault_armed){ g_fault_addr=(uint64_t)info->si_addr; siglongjmp(g_fault_jb, sig); }
+    _exit(128+sig);
+}
+
+/* ---------------- guest memory regions ---------------- */
+#define MAX_REGIONS 256
+typedef struct{ uint64_t lo,hi; } Region;
+static Region g_regions[MAX_REGIONS]; static int g_nregions=0;
+static void add_region(uint64_t lo,uint64_t hi){
+    if(g_nregions<MAX_REGIONS){ g_regions[g_nregions].lo=lo; g_regions[g_nregions].hi=hi; g_nregions++; }
+}
+static bool in_regions(uint64_t a,uint64_t sz){
+    for(int i=0;i<g_nregions;i++) if(a>=g_regions[i].lo && a+sz<=g_regions[i].hi && a+sz>=a) return true;
+    return false;
+}
+/* guest memory access. Validated fast-path for our mappings; other pointers (e.g. host
+ * malloc results handed back to the guest) are attempted and recovered via SIGSEGV jmp. */
+static uint64_t g_cur_pc=0;
+static bool mem_ok(uint64_t a,uint64_t sz){ return in_regions(a,sz); }
+#define CHECK_MEM(addr,sz) do{ if(!mem_ok((addr),(sz))){ /* still try: may be host heap ptr; segv handler recovers */ } }while(0)
+static uint64_t rd_mem(uint64_t addr,int size){ /* size 1,2,4,8 */
+    CHECK_MEM(addr,size); uint64_t v=0;
+    if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault reading %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
+    g_fault_armed=1; memcpy(&v,(void*)(uintptr_t)addr,size); g_fault_armed=0; return v;
+}
+static void wr_mem(uint64_t addr,uint64_t v,int size){
+    CHECK_MEM(addr,size);
+    if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault writing %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
+    g_fault_armed=1; memcpy((void*)(uintptr_t)addr,&v,size); g_fault_armed=0;
+}
+
+/* ---------------- imports ---------------- */
+typedef struct{ char *name; void *fn; int warned; } Import;
+#define MAX_IMPORTS 4096
+static Import g_imports[MAX_IMPORTS]; static int g_nimports=0;
+static void *g_libsystem=NULL;
+static long host_stub(void){ return 0; }
+static const char *variadic_fixed(const char*n,int*fixed){
+    static const struct{ const char *n; int f; } T[]={
+        {"printf",1},{"fprintf",2},{"sprintf",2},{"snprintf",3},{"dprintf",2},
+        {"scanf",1},{"fscanf",2},{"sscanf",2},{"syslog",2},{"open",2},{"openat",3},
+        {"execl",1},{"execle",1},{"execlp",1},{"fcntl",2},{"ioctl",3},
+        {"err",2},{"warn",1},{"errx",2},{"warnx",1},{"printf_chk",5},{"__printf_chk",5},
+    };
+    for(unsigned i=0;i<sizeof(T)/sizeof(T[0]);i++) if(!strcmp(n,T[i].n)){ *fixed=T[i].f; return T[i].n; }
+    return NULL;
+}
+static void* resolve_symbol(const char *sym){
+    const char *name=sym; if(name[0]=='_') name++; /* Mach-O leading underscore */
+    for(int i=0;i<g_nimports;i++) if(!strcmp(g_imports[i].name,name)) return g_imports[i].fn;
+    void *fn=NULL;
+    if(!g_libsystem) g_libsystem=dlopen("/usr/lib/libSystem.B.dylib",RTLD_NOW|RTLD_GLOBAL);
+    if(g_libsystem) fn=dlsym(g_libsystem,name);
+    if(!fn) fn=dlsym(RTLD_DEFAULT,name);
+    if(!fn && !strcmp(name,"dyld_stub_binder")) fn=(void*)host_stub;
+    if(!fn){
+        if(g_trace_imports) fprintf(stderr,"tl-run: unresolved import %s -> stub returning 0\n",sym);
+        fn=(void*)host_stub;
+    } else if(g_trace_imports) fprintf(stderr,"tl-run: import %s -> host %p\n",sym,fn);
+    if(g_nimports<MAX_IMPORTS){ g_imports[g_nimports].name=strdup(name); g_imports[g_nimports].fn=fn; g_imports[g_nimports].warned=0; g_nimports++; }
+    return fn;
+}
+static const char* import_name_for_pc(uint64_t pc){
+    for(int i=0;i<g_nimports;i++) if((uint64_t)(uintptr_t)g_imports[i].fn==pc) return g_imports[i].name;
+    return NULL;
+}
+
+/* ---------------- CPU ---------------- */
+typedef struct{ uint64_t x[31]; uint64_t sp,pc; bool N,Z,C,V; uint64_t v[32][2]; } Cpu;
+static Cpu cpu;
+static uint64_t get_reg(int r,int sf,int use_sp){ if(r==31) return use_sp?cpu.sp:0; uint64_t v=cpu.x[r]; return sf?v:(uint32_t)v; }
+static void set_reg(int r,int sf,int use_sp,uint64_t v){ if(r==31){ if(use_sp) cpu.sp=v; return; } cpu.x[r]= sf?v:(uint32_t)v; }
+static uint64_t mask_sz(int sf){ return sf?~0ULL:0xFFFFFFFFULL; }
+static void set_nz(uint64_t r,int sf){ uint64_t m=mask_sz(sf); r&=m; cpu.Z=(r==0); cpu.N= sf?(r>>63):(r>>31)&1; }
+static uint64_t do_add(uint64_t a,uint64_t b,int sf,int setf,int issub){
+    uint64_t m=mask_sz(sf); a&=m; b&=m; uint64_t r = issub?(a-b):(a+b); r&=m;
+    if(setf){
+        cpu.C = issub ? (a>=b) : (r<a);
+        bool sa=(a>>(sf?63:31))&1, sb=(b>>(sf?63:31))&1, sr=(r>>(sf?63:31))&1;
+        cpu.V = issub ? (sa!=sb && sr!=sa) : (sa==sb && sr!=sa);
+        set_nz(r,sf);
+    }
+    return r;
+}
+static bool cond_true(int c){
+    switch(c&0xF){
+        case 0: return cpu.Z; case 1: return !cpu.Z; case 2: return cpu.C; case 3: return !cpu.C;
+        case 4: return cpu.N; case 5: return !cpu.N; case 6: return cpu.V; case 7: return !cpu.V;
+        case 8: return cpu.C&&!cpu.Z; case 9: return !cpu.C||cpu.Z;
+        case 10: return cpu.N==cpu.V; case 11: return cpu.N!=cpu.V;
+        case 12: return !cpu.Z&&(cpu.N==cpu.V); case 13: return cpu.Z||(cpu.N!=cpu.V);
+        default: return true;
+    }
+}
+static uint64_t strip_pac(uint64_t a){ uint64_t b=a&0x0000FFFFFFFFFFFFULL; return in_regions(b,1)?b:a; }
+/* NEON register helpers: lane 0 is low bits */
+static unsigned __int128 get_v128(int r){ unsigned __int128 v=0; memcpy(&v,cpu.v[r],16); return v; }
+static void set_v128(int r,unsigned __int128 v){ unsigned __int128 t=v; memcpy(cpu.v[r],&t,16); }
+static uint64_t get_elem(unsigned __int128 v,int idx,int esz){
+    int sh=idx*esz*8; if(sh>=128) return 0; uint64_t m = esz>=8?~0ULL:((1ULL<<(esz*8))-1);
+    return (uint64_t)(v>>sh)&m;
+}
+static unsigned __int128 set_elem(unsigned __int128 v,int idx,int esz,uint64_t val){
+    int sh=idx*esz*8; uint64_t m = esz>=8?~0ULL:((1ULL<<(esz*8))-1);
+    unsigned __int128 mask=(unsigned __int128)m<<sh;
+    return (v&~mask)|(((unsigned __int128)(val&m))<<sh);
+}
+
+/* forward */
+static int run_interp(void);
+
+/* ---------------- Mach-O loading ---------------- */
+typedef struct{ const struct segment_command_64 *cmd; uint64_t fileoff_adjust; } SegInfo;
+static unsigned char *g_file=NULL; static size_t g_filesize=0;
+static uint64_t g_slice_off=0; /* offset of mach header in file */
+static const struct mach_header_64 *g_hdr=NULL;
+static struct segment_command_64 *g_segs[64]; static int g_nsegs=0;
+static uint64_t g_entry_pref=0, g_image_pref_base=0, g_slide=0, g_image_actual=0;
+static uint32_t g_chained_off=0,g_chained_size=0;
+static uint32_t g_bind_off=0,g_bind_size=0,g_weak_off=0,g_weak_size=0,g_lazy_off=0,g_lazy_size=0,g_rebase_off=0,g_rebase_size=0;
+static uint32_t g_symoff=0,g_nsyms=0,g_stroff=0,g_strsize=0;
+static uint32_t g_indirect_off=0,g_nindirect=0;
+static struct section_64 *g_sections[1024]; static int g_nsections=0;
+static const char* sym_name(uint32_t idx){
+    if(idx>=g_nsyms) return "";
+    uint32_t strx=*(uint32_t*)(g_file+g_slice_off+g_symoff+ (uint64_t)idx*16);
+    if(strx<g_strsize) return (const char*)(g_file+g_slice_off+g_stroff+strx);
+    return "";
+}
+static int prot_of(uint32_t p){ int r=0; if(p&VM_PROT_READ)r|=PROT_READ; if(p&VM_PROT_WRITE)r|=PROT_WRITE; if(p&VM_PROT_EXECUTE)r|=PROT_EXEC; return r; }
+
+static bool load_file(const char*path){
+    FILE*f=fopen(path,"rb"); if(!f){ fprintf(stderr,"tl-run: cannot open %s: %s\n",path,strerror(errno)); return false; }
+    fseek(f,0,SEEK_END); long sz=ftell(f); fseek(f,0,SEEK_SET);
+    g_file=malloc(sz); if(fread(g_file,1,sz,f)!=(size_t)sz){fclose(f);return false;} fclose(f); g_filesize=sz;
+    uint32_t magic=*(uint32_t*)g_file;
+    if(magic==FAT_MAGIC||magic==FAT_CIGAM){
+        /* fat header is big-endian */
+        uint32_t nfat=OSSwapInt32(((struct fat_header*)g_file)->nfat_arch);
+        int found=0;
+        for(uint32_t i=0;i<nfat;i++){
+            struct fat_arch *a=(void*)(g_file+sizeof(struct fat_header)+i*sizeof(struct fat_arch));
+            uint32_t ct=OSSwapInt32(a->cputype);
+            if(ct==(uint32_t)CPU_TYPE_ARM64){ g_slice_off=OSSwapInt32(a->offset); found=1; break; }
+        }
+        if(!found){ fprintf(stderr,"tl-run: fat binary has no arm64 slice\n"); return false; }
+    } else if(magic==MH_MAGIC_64){
+        g_slice_off=0;
+    } else { fprintf(stderr,"tl-run: not a Mach-O binary (magic %#x)\n",magic); return false; }
+    g_hdr=(void*)(g_file+g_slice_off);
+    if(g_hdr->magic!=MH_MAGIC_64){ fprintf(stderr,"tl-run: slice is not Mach-O 64\n"); return false; }
+    if((g_hdr->cputype&0xFFFFFFu)!=12u){ fprintf(stderr,"tl-run: cpu type %#x is not arm64 - nothing to translate\n",g_hdr->cputype); return false; } /* CPU_TYPE_ARM=12, ABI64 bit stripped */
+    /* collect load commands */
+    unsigned char *p=(unsigned char*)g_hdr+sizeof(*g_hdr);
+    g_nsegs=0; g_entry_pref=0;
+    for(uint32_t i=0;i<g_hdr->ncmds;i++){
+        struct load_command *lc=(void*)p;
+        switch(lc->cmd){
+            case LC_SEGMENT_64: {
+                struct segment_command_64 *sg=(void*)lc;
+                if(g_nsegs<64) g_segs[g_nsegs++]=sg;
+                if(g_nsections+sg->nsects<=1024) for(uint32_t s=0;s<sg->nsects;s++) g_sections[g_nsections++]=(void*)(p+sizeof(*sg)+s*sizeof(struct section_64));
+                if(!g_image_pref_base && sg->vmsize && strcmp(sg->segname,"__PAGEZERO")) g_image_pref_base=sg->vmaddr;
+                break; }
+            case LC_MAIN: g_entry_pref=g_segs[0]?0:0; { struct entry_point_command *e=(void*)lc; /* resolved after mapping using __TEXT */ (void)e; } break;
+            case LC_DYLD_CHAINED_FIXUPS: { struct linkedit_data_command *d=(void*)lc; g_chained_off=d->dataoff; g_chained_size=d->datasize; break; }
+            case LC_DYLD_INFO: case LC_DYLD_INFO_ONLY: {
+                struct dyld_info_command *d=(void*)lc;
+                g_rebase_off=d->rebase_off; g_rebase_size=d->rebase_size;
+                g_bind_off=d->bind_off; g_bind_size=d->bind_size;
+                g_weak_off=d->weak_bind_off; g_weak_size=d->weak_bind_size;
+                g_lazy_off=d->lazy_bind_off; g_lazy_size=d->lazy_bind_size; break; }
+            case LC_SYMTAB: { struct symtab_command *s=(void*)lc; g_symoff=s->symoff; g_nsyms=s->nsyms; g_stroff=s->stroff; g_strsize=s->strsize; break; }
+            case LC_DYSYMTAB: { struct dysymtab_command *d=(void*)lc; g_indirect_off=d->indirectsymoff; g_nindirect=d->nindirectsyms; break; }
+            case LC_THREAD: case LC_UNIXTHREAD: {
+                struct thread_command *t=(void*)lc; uint32_t *fl=(void*)((char*)lc+sizeof(*lc));
+                /* flavor COUNT... pc is at offset for arm64_thread_state64: x[29],sp,pc */
+                if(t->cmd==LC_THREAD||t->cmd==LC_UNIXTHREAD){
+                    for(uint32_t off=16; off+8<=lc->cmdsize; off+=4){ (void)fl; (void)off; break; }
+                } break; }
+            default: break;
+        }
+        p+=lc->cmdsize;
+    }
+    /* entry: LC_MAIN entryoff relative to __TEXT vmaddr */
+    {
+        unsigned char *q=(unsigned char*)g_hdr+sizeof(*g_hdr);
+        for(uint32_t i=0;i<g_hdr->ncmds;i++){ struct load_command *lc=(void*)q;
+            if(lc->cmd==LC_MAIN){ struct entry_point_command *e=(void*)lc; g_entry_pref=g_image_pref_base+e->entryoff; }
+            if((lc->cmd==LC_THREAD||lc->cmd==LC_UNIXTHREAD)&&!g_entry_pref){
+                /* thread_command(8) + flavor,count(8) + arm64_thread_state64{x[29],fp,lr,sp,pc} */
+                if(lc->cmdsize>=16+33*8){
+                    uint64_t *state=(uint64_t*)((char*)lc+16);
+                    g_entry_pref=state[32]; /* pc */
+                }
+            }
+            q+=lc->cmdsize; }
+    }
+    if(!g_entry_pref){ /* fallback: __text section addr */
+        for(int i=0;i<g_nsections;i++) if(!strcmp(g_sections[i]->sectname,"__text")){ g_entry_pref=g_sections[i]->addr; break; }
+    }
+    return g_entry_pref!=0;
+}
+
+/* classic dyld bind/rebase opcode streams */
+static uint64_t uleb(const unsigned char**pp,const unsigned char*end){
+    uint64_t r=0; int sh=0; const unsigned char*p=*pp;
+    while(p<end){ unsigned char b=*p++; r|=(uint64_t)(b&0x7F)<<sh; if(!(b&0x80))break; sh+=7; }
+    *pp=p; return r;
+}
+static int64_t sleb(const unsigned char**pp,const unsigned char*end){
+    uint64_t r=0; int sh=0; const unsigned char*p=*pp; unsigned char b=0;
+    while(p<end){ b=*p++; r|=(uint64_t)(b&0x7F)<<sh; sh+=7; if(!(b&0x80))break; }
+    *pp=p; return (sh<64 && (b&0x40)) ? (int64_t)(r|(~0ULL<<sh)) : (int64_t)r;
+}
+static int apply_bind_stream(uint32_t off,uint32_t size,int is_rebase){
+    const unsigned char *p=g_file+g_slice_off+off, *end=p+size;
+    char sym[512]={0}; uint64_t segaddr=0; uint64_t offset=0; int type=1; int64_t addend=0;
+    while(p<end){
+        unsigned char op=*p++; int opc=op>>4, imm=op&0xF;
+        switch(opc){
+            case 0: if(is_rebase) goto done; return 0;
+            case 1: { /* SET_SYMBOL_TRAILING_FLAGS_IMM */ const unsigned char*s=p; while(p<end&&*p){p++;} size_t l=p-s; if(l>=sizeof(sym))l=sizeof(sym)-1; memcpy(sym,s,l); sym[l]=0; p++; break; }
+            case 2: type=imm; break;
+            case 3: addend=sleb(&p,end); break;
+            case 4: { offset=uleb(&p,end); /* segment index encoded in imm? SET_SEGMENT_AND_OFFSET_ULEB: imm is seg index */ goto setseg; }
+            case 5: offset+=uleb(&p,end); break;
+            case 6: /* DO_BIND */ {
+                if(is_rebase){ /* rebase target in offset */ }
+                else { void*fn=resolve_symbol(sym); uint64_t v=(uint64_t)(uintptr_t)fn+addend; if(g_trace_imports)fprintf(stderr,"bind %s @%#llx\n",sym,(unsigned long long)(segaddr+offset)); wr_mem(segaddr+offset,v,8); }
+                break; }
+            case 7: { if(is_rebase){} else { void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=8; break; }
+            case 8: { uint64_t skip=uleb(&p,end)*8, cnt=uleb(&p,end); for(uint64_t i=0;i<cnt;i++){ if(!is_rebase){void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=skip; } break; }
+            case 9: { uint64_t skip=imm*8; if(!is_rebase){void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=skip+8; break; }
+            case 10: { uint64_t offv=uleb(&p,end); if(is_rebase){} else {void*fn=resolve_symbol(sym); wr_mem(segaddr+offset,(uint64_t)(uintptr_t)fn+addend,8);} offset+=offv+(uint64_t)type*8; /* BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB: advance by uleb + sizeof(ptr) approx type=1 */ break; }
+            default:
+            setseg: {
+                /* imm (for opcode 4) is segment ordinal; find nth non-PAGEZERO segment */
+                int idx=imm, n=0; segaddr=0;
+                for(int i=0;i<g_nsegs;i++){ if(!strcmp(g_segs[i]->segname,"__PAGEZERO")) continue; if(n==idx){ segaddr=g_segs[i]->vmaddr+g_slide; break; } n++; }
+                break; }
+        }
+        (void)type;
+    }
+done: return 1;
+}
+
+static int apply_chained(void){
+    if(!g_chained_off) return 0;
+    const unsigned char *base=g_file+g_slice_off+g_chained_off;
+    struct dyld_chained_fixups_header *h=(void*)base;
+    struct dyld_chained_starts_in_image *starts=(void*)(base+h->starts_offset);
+    /* imports */
+    uint64_t *import_vals=NULL;
+    if(h->imports_count){
+        import_vals=calloc(h->imports_count,sizeof(uint64_t));
+        for(uint32_t i=0;i<h->imports_count;i++){
+            const char *name=NULL; int64_t iadd=0;
+            if(h->imports_format==1){ struct dyld_chained_import *im=(void*)(base+h->imports_offset+i*sizeof(struct dyld_chained_import)); name=(const char*)(base+h->symbols_offset+im->name_offset); }
+            else if(h->imports_format==2){ struct dyld_chained_import_addend *im=(void*)(base+h->imports_offset+i*(sizeof(struct dyld_chained_import_addend))); name=(const char*)(base+h->symbols_offset+im->name_offset); iadd=im->addend; }
+            else if(h->imports_format==3){ struct dyld_chained_import_addend64 *im=(void*)(base+h->imports_offset+i*(sizeof(struct dyld_chained_import_addend64))); name=(const char*)(base+h->symbols_offset+im->name_offset); iadd=(int64_t)im->addend; }
+            else { fprintf(stderr,"tl-run: unsupported chained imports_format %u\n",h->imports_format); free(import_vals); return -1; }
+            import_vals[i]=(uint64_t)(uintptr_t)resolve_symbol(name)+iadd;
+        }
+    }
+    for(uint32_t s=0;s<starts->seg_count;s++){
+        uint32_t soff=starts->seg_info_offset[s]; if(!soff) continue;
+        struct dyld_chained_starts_in_segment *seg=(void*)((unsigned char*)starts+soff);
+        uint64_t seg_actual=g_image_actual+seg->segment_offset;
+        for(int pg=0;pg<seg->page_count;pg++){
+            uint16_t ps=seg->page_start[pg]; if(ps==DYLD_CHAINED_PTR_START_NONE) continue;
+            uint16_t starts_list[64]; int nstarts=0;
+            if(ps&DYLD_CHAINED_PTR_START_MULTI){
+                uint16_t *cs=&seg->page_start[seg->page_count]; int idx=ps&0x7FFF;
+                for(int k=0;k<200;k++){ uint16_t v=cs[idx+k]; starts_list[nstarts++]=v&0x7FFF; if(v&DYLD_CHAINED_PTR_START_LAST||nstarts>=64)break; }
+            } else starts_list[nstarts++]=ps;
+            for(int si=0;si<nstarts;si++){
+                uint64_t addr=seg_actual+(uint64_t)pg*seg->page_size+starts_list[si];
+                for(int guard=0;guard<100000;guard++){
+                    uint64_t raw=rd_mem(addr,8);
+                    uint64_t nextoff, val;
+                    if(seg->pointer_format==2||seg->pointer_format==6){ /* DYLD_CHAINED_PTR_64 / _OFFSET */
+                        int bind=(raw>>63)&1; nextoff=((raw>>51)&0xFFF)*4;
+                        if(bind){ uint32_t ord=raw&0xFFFFFF; int64_t ad=(raw>>24)&0xFF; val=import_vals[ord]+ad; }
+                        else { uint64_t tgt=raw&0xFFFFFFFFFULL; uint64_t high8=(raw>>36)&0xFF; val=(high8<<56)|(((tgt+g_slide)&0xFFFFFFFFFULL)); if(seg->pointer_format==6) val=g_image_actual+tgt; }
+                    } else { /* ARM64E family formats 1,9,12 */
+                        int auth=(raw>>63)&1, bind=(raw>>62)&1;
+                        nextoff=((raw>>51)&0x7FF)*4;
+                        if(bind){
+                            uint32_t ord;
+                            if(seg->pointer_format==12) ord=raw&0xFFFFFF; else ord=raw&0xFFFF;
+                            int64_t ad=0;
+                            if(!auth){ ad=sext((raw>>32)&0x7FFFF,19); }
+                            if(ord<h->imports_count) val=import_vals[ord]+ad; else val=0;
+                        } else {
+                            uint64_t tgt;
+                            if(auth) tgt=raw&0xFFFFFFFFULL; else tgt=raw&((1ULL<<43)-1);
+                            if(seg->pointer_format==1&&!auth) val=tgt+g_slide; /* vmaddr */
+                            else val=g_image_actual+tgt;                    /* vm offset (9,12) or auth runtimeOffset */
+                        }
+                    }
+                    wr_mem(addr,val,8);
+                    if(!nextoff) break;
+                    addr+=nextoff;
+                }
+            }
+        }
+    }
+    free(import_vals); return 1;
+}
+
+static void apply_indirect_fallback(void){
+    if(!g_indirect_off||!g_nsyms) return;
+    uint32_t *ind=(uint32_t*)(g_file+g_slice_off+g_indirect_off);
+    for(int i=0;i<g_nsections;i++){
+        struct section_64 *s=g_sections[i];
+        uint32_t type=s->flags&SECTION_TYPE;
+        if(type!=S_SYMBOL_STUBS&&type!=S_LAZY_SYMBOL_POINTERS&&type!=S_NON_LAZY_SYMBOL_POINTERS) continue;
+        uint64_t entsz = (type==S_SYMBOL_STUBS)? (s->reserved2?s->reserved2:12) : 8;
+        if(!entsz) continue;
+        for(uint64_t j=0;j*entsz<s->size;j++){
+            uint32_t idx=s->reserved1+j; if(idx>=g_nindirect) continue;
+            const char *nm=sym_name(ind[idx]); if(!*nm) continue;
+            void*fn=resolve_symbol(nm);
+            if(type==S_SYMBOL_STUBS){ /* stub loads via GOT slot at addr area; GOT handled by its own section */ continue; }
+            uint64_t a=s->addr+g_slide+j*8; wr_mem(a,(uint64_t)(uintptr_t)fn,8);
+        }
+    }
+}
+
+static bool map_guest(void){
+    uint64_t lo=~0ULL,hi=0;
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize) continue; if(s->vmaddr<lo)lo=s->vmaddr; if(s->vmaddr+s->vmsize>hi)hi=s->vmaddr+s->vmsize; }
+    if(hi<=lo){ fprintf(stderr,"tl-run: no loadable segments\n"); return false; }
+    uint64_t span=align_up(hi-lo,0x1000);
+    void *res=mmap(NULL,span,PROT_NONE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if(res==MAP_FAILED){ perror("tl-run: reserve guest address space"); return false; }
+    g_image_actual=(uint64_t)(uintptr_t)res; g_slide=g_image_actual-g_image_pref_base;
+    /* note: preferred image base may differ from lo if first seg isn't __TEXT; use lo for slide of vmaddr targets */
+    g_slide=g_image_actual-lo; /* vmaddr+g_slide works for all segments since lo is min vmaddr */
+    /* adjust: g_image_pref_base should be lo for rebase math */
+    g_image_pref_base=lo;
+    for(int i=0;i<g_nsegs;i++){
+        struct segment_command_64*s=g_segs[i];
+        if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize) continue;
+        uint64_t actual=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000);
+        void*m=mmap((void*)(uintptr_t)actual,sz,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE|MAP_FIXED,-1,0);
+        if(m==MAP_FAILED){ fprintf(stderr,"tl-run: mmap segment %s at %#llx failed: %s\n",s->segname,(unsigned long long)actual,strerror(errno)); return false; }
+        if(s->filesize) memcpy((void*)(uintptr_t)actual,g_file+g_slice_off+s->fileoff,s->filesize);
+        if(mprotect((void*)(uintptr_t)actual,sz,prot_of(s->initprot))){ /* keep RW on failure */ }
+        add_region(actual,actual+sz);
+    }
+    g_entry_pref=g_entry_pref+g_slide;
+    return true;
+}
+
+/* ---------------- info mode ---------------- */
+static int info_mode(const char*path){
+    if(!load_file(path)) return 126;
+    printf("file: %s\n",path);
+    printf("arch: arm64 (cputype %#x subtype %#x)\n",g_hdr->cputype,g_hdr->cpusubtype);
+    printf("entry: %#llx\n",(unsigned long long)g_entry_pref);
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; printf("  %-16s vmaddr=%#llx vmsize=%#llx fileoff=%#llx filesize=%#llx initprot=%u nsects=%u\n",s->segname,(unsigned long long)s->vmaddr,(unsigned long long)s->vmsize,(unsigned long long)s->fileoff,(unsigned long long)s->filesize,s->initprot,s->nsects); }
+    printf("undefined symbols:\n");
+    for(uint32_t i=0;i<g_nsyms;i++){
+        struct nlist_64 *s=(void*)(g_file+g_slice_off+g_symoff+(uint64_t)i*16);
+        if((s->n_type&N_TYPE)==N_UNDF) printf("  %s\n",sym_name(i));
+    }
+    if(g_chained_off){
+        struct dyld_chained_fixups_header *h=(void*)(g_file+g_slice_off+g_chained_off);
+        printf("chained fixups: %u imports\n",h->imports_count);
+        for(uint32_t i=0;i<h->imports_count;i++){
+            const char*nm=NULL;
+            if(h->imports_format==1||h->imports_format==2){ struct dyld_chained_import *im=(void*)(g_file+g_slice_off+g_chained_off+h->imports_offset+i*(h->imports_format==1?sizeof(struct dyld_chained_import):sizeof(struct dyld_chained_import_addend))); nm=(const char*)(g_file+g_slice_off+g_chained_off+h->symbols_offset+im->name_offset); }
+            else if(h->imports_format==3){ struct dyld_chained_import_addend64 *im=(void*)(g_file+g_slice_off+g_chained_off+h->imports_offset+i*sizeof(struct dyld_chained_import_addend64)); nm=(const char*)(g_file+g_slice_off+g_chained_off+h->symbols_offset+im->name_offset); }
+            if(nm) printf("  import %s\n",nm);
+        }
+    }
+    unsigned char *p=(unsigned char*)g_hdr+sizeof(*g_hdr);
+    for(uint32_t i=0;i<g_hdr->ncmds;i++){ struct load_command*lc=(void*)p; if(lc->cmd==LC_LOAD_DYLIB||lc->cmd==LC_LOAD_WEAK_DYLIB||lc->cmd==LC_REEXPORT_DYLIB){ struct dylib_command*d=(void*)lc; printf("library: %s\n",(char*)d+(d->dylib.name.offset)); } p+=lc->cmdsize; }
+    return 0;
+}
+
+/* ---------------- interpreter ---------------- */
+static int svc_emulate(void){
+    /* macOS BSD syscall trap: x16 = syscall number (SYS_xxx), args x0... */
+    uint64_t nr=cpu.x[16]&0x00FFFFFFULL; /* strip macOS syscall class (0x2000000=UNIX) */
+    switch(nr){
+        case 1: exit((int)cpu.x[0]); /* SYS_exit */
+        case 4: { long r=write((int)cpu.x[0],(void*)(uintptr_t)cpu.x[1],cpu.x[2]); cpu.x[0]=r; cpu.C=(r<0); return 0; }
+        case 3: { long r=read((int)cpu.x[0],(void*)(uintptr_t)cpu.x[1],cpu.x[2]); cpu.x[0]=r; cpu.C=(r<0); return 0; }
+        default: fprintf(stderr,"tl-run: unimplemented svc syscall %llu at pc=%#llx\n",(unsigned long long)nr,(unsigned long long)cpu.pc); return -1;
+    }
+}
+static void host_call_dispatch(const char*name,void*fn){
+    uint64_t a[6]; for(int i=0;i<6;i++) a[i]=cpu.x[i];
+    uint64_t sbuf[16]={0}; uint64_t *sargs=NULL; long ns=0;
+    int fixed=-1;
+    if(variadic_fixed(name,&fixed)){
+        /* Darwin arm64 variadic: varargs are all on the stack in 8-byte slots */
+        uint64_t *gs=(uint64_t*)(uintptr_t)cpu.sp;
+        for(int i=fixed;i<6;i++) a[i]=gs[i-fixed];
+        int rem=6-fixed; if(rem<0)rem=0;
+        for(int i=0;i<8;i++) sbuf[i]=gs[rem+i];
+        sargs=sbuf; ns=8;
+        if(g_trace_imports) fprintf(stderr,"tl-run: variadic host call %s fixed=%d args0=%#llx stack0=%#llx\n",name,fixed,(unsigned long long)a[0],(unsigned long long)sbuf[0]);
+    } else {
+        /* non-variadic: stack args (7th+) live at [sp] on guest stack */
+        if(in_regions(cpu.sp,64)){ sargs=(uint64_t*)(uintptr_t)cpu.sp; ns=8; }
+    }
+    uint64_t ret_pc=cpu.x[30];
+    if(g_trace_imports) fprintf(stderr,"tl-run: call %s(%#llx,%#llx,%#llx,%#llx) -> ret %#llx\n",name,(unsigned long long)a[0],(unsigned long long)a[1],(unsigned long long)a[2],(unsigned long long)a[3],(unsigned long long)ret_pc);
+    long r=tl_host_call(fn,a[0],a[1],a[2],a[3],a[4],a[5],sargs,ns);
+    cpu.x[0]=(uint64_t)r;
+    cpu.pc=strip_pac(ret_pc);
+}
+static int run_interp(void){
+    uint64_t steps=0;
+    struct sigaction sa; memset(&sa,0,sizeof(sa)); sa.sa_sigaction=fault_handler; sa.sa_flags=SA_SIGINFO|SA_ONSTACK;
+    sigaction(SIGSEGV,&sa,NULL); sigaction(SIGBUS,&sa,NULL);
+    while(1){
+        if(cpu.pc==0) break;
+        const char *imp=import_name_for_pc(cpu.pc);
+        if(imp){
+            /* distinguish data-import address accidentally branched to vs function: all our imports assumed callable */
+            host_call_dispatch(imp,g_imports[0].fn==NULL?NULL:(void*)(uintptr_t)cpu.pc);
+            /* note: fn pointer is exactly cpu.pc (host address stored in got) */
+            continue;
+        }
+        if(g_max_steps && ++steps>g_max_steps){ fprintf(stderr,"tl-run: TL_MAX_STEPS exceeded at pc=%#llx\n",(unsigned long long)cpu.pc); return 124; }
+        g_cur_pc=cpu.pc;
+        if(!in_regions(cpu.pc,4) && cpu.pc!=0){
+            /* may be a host pointer returned by malloc etc mistakenly, or bad jump */
+            fprintf(stderr,"tl-run: pc=%#llx is not in guest memory (bad jump / unsupported host callback)\n",(unsigned long long)cpu.pc); return 126;
+        }
+        uint32_t insn=(uint32_t)rd_mem(cpu.pc,4);
+        if(g_trace) fprintf(stderr,"pc=%#llx insn=%08x x0=%#llx x1=%#llx x8=%#llx x9=%#llx x16=%#llx x30=%#llx sp=%#llx v0lo=%#llx v0hi=%#llx v1lo=%#llx v2lo=%#llx\n",(unsigned long long)cpu.pc,insn,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.x[8],(unsigned long long)cpu.x[9],(unsigned long long)cpu.x[16],(unsigned long long)cpu.x[30],(unsigned long long)cpu.sp,(unsigned long long)cpu.v[0][0],(unsigned long long)cpu.v[0][1],(unsigned long long)cpu.v[1][0],(unsigned long long)cpu.v[2][0]);
+        uint64_t pc=cpu.pc, next=pc+4;
+        int sf3123 = (insn>>31)&1; (void)sf3123;
+        /* HINT / barriers / PAC hint-space (incl. BTI): no-op */
+        if((insn&0xFFFFF000)==0xD5032000 || (insn&0xFFFFF000)==0xD5033000){ cpu.pc=next; continue; }
+        /* MRS/MSR/SYS: ignore (register reads as 0) */
+        if((insn&0xFFC00000)==0xD5000000){ cpu.pc=next; continue; }
+        /* SVC */
+        if((insn&0xFFE0001F)==0xD4000001){ if(svc_emulate()<0) return 126; cpu.pc=next; continue; }
+        if((insn&0xFFE0001F)==0xD4200000){ fprintf(stderr,"tl-run: BRK at pc=%#llx\n",(unsigned long long)pc); return 126; }
+        if((insn&0xFFE0001F)==0xD4400000){ fprintf(stderr,"tl-run: HLT at pc=%#llx\n",(unsigned long long)pc); return 126; }
+
+        /* ADR / ADRP */
+        if((insn&0x9F000000)==0x10000000 || (insn&0x9F000000)==0x90000000){
+            int op=(insn>>31)&1, rd=insn&31;
+            int64_t imm=sext((((insn>>5)&0x7FFFF)<<2)|((insn>>29)&3),21); /* immhi:immlo */
+            uint64_t v= op ? ((pc&~0xFFFULL)+(uint64_t)(imm<<12)) : (pc+(uint64_t)imm);
+            set_reg(rd,1,0,v); cpu.pc=next; continue;
+        }
+        /* B / BL */
+        if((insn&0x7C000000)==0x14000000){
+            int64_t imm=sext(insn&0x3FFFFFF,26)<<2;
+            if((insn>>31)&1) cpu.x[30]=next;
+            cpu.pc=pc+imm; continue;
+        }
+        /* B.cond */
+        if((insn&0xFF000010)==0x54000000){
+            int64_t imm=sext((insn>>5)&0x7FFFF,19)<<2;
+            cpu.pc= cond_true(insn&15)? pc+imm:next; continue;
+        }
+        /* CBZ/CBNZ */
+        if((insn&0x7F000000)==0x34000000 || (insn&0x7F000000)==0x35000000){
+            int sf=(insn>>31)&1, nz=(insn>>24)&1, rt=insn&31;
+            int64_t imm=sext((insn>>5)&0x7FFFF,19)<<2;
+            bool z=(get_reg(rt,sf,0)==0);
+            cpu.pc= ((nz? !z:z)? pc+imm:next); continue;
+        }
+        /* TBZ/TBNZ */
+        if((insn&0x7F000000)==0x36000000 || (insn&0x7F000000)==0x37000000){
+            int nz=(insn>>24)&1; int bit=(((insn>>31)&1)<<5)|((insn>>19)&31);
+            int64_t imm=sext((insn>>5)&0x3FFF,14)<<2; int rt=insn&31;
+            bool b=(cpu.x[rt]>>bit)&1;
+            cpu.pc= ((nz?b:!b)? pc+imm:next); continue;
+        }
+        /* BR / BLR / RET */
+        if((insn&0xFFFFFC1F)==0xD61F0000 || (insn&0xFFFFFC1F)==0xD63F0000 || (insn&0xFFFFFC1F)==0xD65F0000){
+            int rn=(insn>>5)&31; uint64_t tgt=cpu.x[rn];
+            if((insn&0xFFFFFC1F)==0xD63F0000) cpu.x[30]=next;
+            if((insn&0xFFFFFC1F)==0xD65F0000 && rn==31) tgt=cpu.x[30];
+            cpu.pc=strip_pac(tgt); continue;
+        }
+        /* ADD/SUB immediate */
+        if((insn&0x1F000000)==0x11000000){
+            int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1, sh=(insn>>22)&3;
+            uint32_t imm=(insn>>10)&0xFFF; if(sh==1) imm<<=12; else if(sh>1) goto undef;
+            int rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,1);
+            uint64_t r=do_add(a,imm,sf,S,sub);
+            if(!(S&&rd==31)) set_reg(rd,sf,1,r);
+            cpu.pc=next; continue;
+        }
+        /* Logical immediate */
+        if(((insn>>23)&0x3F)==0x24){
+            int sf=(insn>>31)&1, opc=(insn>>29)&3, S=(insn>>29)&1; (void)S;
+            int N=(insn>>22)&1, immr=(insn>>16)&0x3F, imms=(insn>>10)&0x3F;
+            /* decode bitmask immediate */
+            int len=0; { uint32_t x=N<<6|(~imms&0x3F); /* find highest set bit */ for(int i=6;i>=0;i--) if(x>>i&1){len=i;break;} }
+            if(len<1) goto undef;
+            int levels=(1<<len)-1, s=imms&levels, r_=immr&levels;
+            int esize=1<<len;
+            uint64_t welem=(1ULL<<(s+1))-1;
+            /* rotate right by r_ within esize */
+            if(r_) welem=(welem>>r_)|(welem<<(esize-r_));
+            uint64_t maskv=0; if(sf||esize<64){ int reps=64/esize; for(int i=0;i<reps;i++) maskv|=welem<<(i*esize); }
+            else maskv=welem;
+            int rn=(insn>>5)&31, rd=insn&31; uint64_t a=get_reg(rn,sf,0), res=0;
+            if(opc==0) res=a&maskv; else if(opc==1) res=a|maskv; else if(opc==2) res=a^maskv; else res=a&maskv;
+            res&=mask_sz(sf);
+            if(opc==3){ set_nz(res,sf); if(rd!=31) set_reg(rd,sf,0,res); } else set_reg(rd,sf,0,res);
+            cpu.pc=next; continue;
+        }
+        /* Move wide */
+        if(((insn>>23)&0x3F)==0x25){
+            int sf=(insn>>31)&1, opc=(insn>>29)&3, hw=(insn>>21)&3;
+            uint32_t imm=(insn>>5)&0xFFFF; int rd=insn&31;
+            uint64_t cur=get_reg(rd,sf,0), v=0; uint64_t sh=(uint64_t)hw*16;
+            if(!sf && hw>=2) goto undef;
+            if(opc==2) v=(uint64_t)imm<<sh;               /* MOVZ */
+            else if(opc==0) v=~((uint64_t)imm<<sh);       /* MOVN */
+            else if(opc==3){ v=(cur&~(0xFFFFULL<<sh))|((uint64_t)imm<<sh); } /* MOVK */
+            else goto undef;
+            set_reg(rd,sf,0,v&mask_sz(sf)); cpu.pc=next; continue;
+        }
+        /* ADD/SUB shifted register */
+        if((insn&0x1FE00000)==0x0B000000){
+            int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1, shift=(insn>>22)&3;
+            int rm=(insn>>16)&31, amt=(insn>>10)&0x3F, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t b=get_reg(rm,sf,0);
+            if(!sf) amt&=31;
+            if(shift==0) b<<=amt; else if(shift==1) b>>=amt; else if(shift==2) b=(uint64_t)((int64_t)(sf?b:(uint32_t)b)>>amt); else goto undef;
+            uint64_t r=do_add(get_reg(rn,sf,1),b,sf,S,sub);
+            if(!(S&&rd==31)) set_reg(rd,sf,1,r);
+            cpu.pc=next; continue;
+        }
+        /* ADD/SUB extended register */
+        if((insn&0x1FE00000)==0x0B200000){
+            int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1;
+            int rm=(insn>>16)&31, opt=(insn>>13)&7, amt=(insn>>10)&7, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t raw=cpu.x[rm]; uint64_t b=0;
+            switch(opt){
+                case 0: b=raw&0xFF; break; case 1: b=raw&0xFFFF; break; case 2: b=raw&0xFFFFFFFFULL; break; case 3: b=raw; break;
+                case 4: b=sext(raw&0xFF,8); break; case 5: b=sext(raw&0xFFFF,16); break; case 6: b=sext(raw&0xFFFFFFFFULL,32); break; case 7: b=raw; break;
+            }
+            b<<=amt;
+            uint64_t r=do_add(get_reg(rn,sf,1),b,sf,S,sub);
+            if(!(S&&rd==31)) set_reg(rd,sf,1,r);
+            cpu.pc=next; continue;
+        }
+        /* Logical shifted register */
+        if((insn&0x1F000000)==0x0A000000){
+            int sf=(insn>>31)&1, opc=(insn>>29)&3, shift=(insn>>22)&3, neg=(insn>>21)&1;
+            int rm=(insn>>16)&31, amt=(insn>>10)&0x3F, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t b=get_reg(rm,sf,0); if(!sf)amt&=31;
+            if(shift==0)b<<=amt; else if(shift==1)b>>=amt; else if(shift==2)b=(uint64_t)((int64_t)(sf?b:(uint32_t)b)>>amt); else if(shift==3){ int a=amt%(sf?64:32); b=a? ((b>>a)|(b<<(64-a))) : b; if(!sf)b=(uint32_t)b; }
+            if(neg)b=~b;
+            uint64_t a=get_reg(rn,sf,0), res=0;
+            if(opc==0)res=a&b; else if(opc==1)res=a|b; else if(opc==2)res=a^b; else res=a&b;
+            res&=mask_sz(sf);
+            if(opc==3){ set_nz(res,sf); if(rd!=31) set_reg(rd,sf,0,res); } else set_reg(rd,sf,0,res);
+            cpu.pc=next; continue;
+        }
+        /* ADC/SBC */
+        if((insn&0x1FE00000)==0x1A000000 || (insn&0x1FE00000)==0x3A000000){
+            int sf=(insn>>31)&1, sub=(insn>>30)&1, S=(insn>>29)&1;
+            int rm=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0);
+            uint64_t r = sub ? (a-b-(cpu.C?0:1)) : (a+b+(cpu.C?1:0));
+            r&=mask_sz(sf);
+            if(S){ /* simplified flags */ set_nz(r,sf); }
+            set_reg(rd,sf,0,r); cpu.pc=next; continue;
+        }
+        /* Conditional select */
+        if((insn&0x1FE00000)==0x1A800000){
+            int sf=(insn>>31)&1, op2=(insn>>10)&3;
+            int rm=(insn>>16)&31, cond=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), r=0;
+            bool t=cond_true(cond);
+            if(op2==0) r=t?a:b;
+            else if(op2==1) r=t?a:~b;
+            else if(op2==2) r=t?b:~a;
+            else r=t?b:~a;
+            if(op2==1&&t) r=a; if(op2==1&&!t) r=~b;
+            if(op2==2&&t) r=b; if(op2==2&&!t) r=~a;
+            set_reg(rd,sf,0,r&mask_sz(sf)); cpu.pc=next; continue;
+        }
+        /* Data-processing 2-source: UDIV/SDIV/LSLV/LSRV/ASRV/RORV */
+        if((insn&0x7FE00000)==0x1AC00000){
+            int sf=(insn>>31)&1, opc=(insn>>10)&0x3F;
+            int rm=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), r=0; int bits=sf?64:32;
+            if(!sf){a&=0xFFFFFFFFULL;b&=0xFFFFFFFFULL;}
+            switch(opc){
+                case 2: r=b? a/b:0; break; /* UDIV: encoding opcode map below corrected by bits15-10 */
+                case 3: { int64_t sa=sf?(int64_t)a:(int32_t)a, sb=sf?(int64_t)b:(int32_t)b; r=sb? sa/sb:0; break; }
+                case 8: r=a<<(b%bits); break; case 9: r=a>>(b%bits); break;
+                case 10: r=(uint64_t)((int64_t)(sf?a:(int32_t)a)>>(b%bits)); break;
+                case 11: { int s=b%bits; r=s?((a>>s)|(a<<(bits-s))):a; break; }
+                default: goto undef;
+            }
+            set_reg(rd,sf,0,r); cpu.pc=next; continue;
+        }
+        /* MADD/MSUB/MUL + DP3 long (SMADDL/UMULH etc): bits28-24=11011, bits23-21 group, bit15 sub */
+        if((insn&0x1F000000)==0x1B000000){
+            int sf=(insn>>31)&1, grp=(insn>>21)&7, sub=(insn>>15)&1;
+            int rm=(insn>>16)&31, ra=(insn>>10)&31, rn=(insn>>5)&31, rd=insn&31;
+            uint64_t a=get_reg(rn,sf,0), b=get_reg(rm,sf,0), c=(ra==31)?0:get_reg(ra,sf,0);
+            uint64_t r=0;
+            if(grp==0){ r= sub?(c-a*b):(c+a*b); set_reg(rd,sf,0,r&mask_sz(sf)); }
+            else if(grp==5){ __uint128_t p=(__uint128_t)(uint32_t)a*(uint32_t)b; r=(uint64_t)(sub?((__uint128_t)c-p):((__uint128_t)c+p)); set_reg(rd,1,0,r); }
+            else if(grp==1){ __int128_t p=(__int128_t)(int32_t)a*(int32_t)b; r=(uint64_t)(sub?((__int128_t)c-p):((__int128_t)c+p)); set_reg(rd,1,0,r); }
+            else if(grp==6){ r=(uint64_t)(((unsigned __int128)a*b)>>64); set_reg(rd,1,0,r); }
+            else if(grp==2){ r=(uint64_t)(((signed __int128)(int64_t)a*(int64_t)b)>>64); set_reg(rd,1,0,r); }
+            else goto undef;
+            cpu.pc=next; continue;
+        }
+        /* Bitfield aliases for common shifts/extensions (UBFM/SBFM) */
+        if(((insn>>22)&0x1FF)==0x1B0 || ((insn>>22)&0x1FF)==0x0B0 || ((insn>>24)&0x3F)==0x13 || ((insn>>24)&0x3F)==0x33){
+            /* handled below cautiously by exact top patterns */
+        }
+        if((insn&0x7F800000)==0x13000000 || (insn&0x7F800000)==0x53000000 || (insn&0x7F800000)==0x93000000 || (insn&0x7F800000)==0xD3000000){
+            int sf=(insn>>31)&1; int opc=(insn>>29)&3;
+            int immr=(insn>>16)&0x3F, imms=(insn>>10)&0x3F, rn=(insn>>5)&31, rd=insn&31;
+            int bits=sf?64:32; uint64_t src=get_reg(rn,sf,0);
+            uint64_t r=0;
+            if(!sf){ immr&=31; imms&=31; }
+            if(opc==2){ /* UBFM */
+                if(immr==0 && imms< bits) r=src&((imms==63)?~0ULL:((1ULL<<(imms+1))-1)); /* UXTb/h/w */
+                else if(imms==bits-1) r=src>>immr; /* LSR */
+                else if(immr==((- (bits-imms-1))& (bits-1)) || imms==bits-1-immr) r=src<<(bits-1-imms); /* LSL approx: shift = bits-1-imms when immr = bits-shift */
+                else if(immr<=imms) r=(src>>immr)&((1ULL<<(imms-immr+1))-1);
+                else goto undef;
+            } else if(opc==0){ /* SBFM */
+                if(immr==0){ int w=imms+1; int64_t sv=sext(src&((w>=64)?~0ULL:((1ULL<<w)-1)),w); r=(uint64_t)sv; } /* SXTb/h/w */
+                else if(imms==bits-1) r=(uint64_t)((int64_t)(sf?src:(int32_t)src)>>immr); /* ASR */
+                else if(immr<=imms){ r=(src>>immr)&((1ULL<<(imms-immr+1))-1); }
+                else goto undef;
+            } else goto undef;
+            set_reg(rd,sf,0,r&mask_sz(sf)); cpu.pc=next; continue;
+        }
+        /* ---- ASIMD subset (vector) ---- */
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&1)){
+            /* three-same */
+            int Q=(insn>>30)&1, U=(insn>>29)&1, size=(insn>>22)&3;
+            int rm=(insn>>16)&31, opc=(insn>>11)&31, rn=(insn>>5)&31, rd=insn&31;
+            int total=Q?16:8, esz=1<<size, n=total/esz;
+            if(opc==3){
+                unsigned __int128 a=get_v128(rn), b=get_v128(rm), old=get_v128(rd), r=0;
+                unsigned __int128 mask = Q?~(unsigned __int128)0:0xFFFFFFFFFFFFFFFFULL;
+                a&=mask;b&=mask;old&=mask;
+                if(!U && size==0) r=a&b; else if(!U && size==1) r=a&~b; else if(!U && size==2) r=a|b;
+                else if(!U && size==3) r=a|~b;
+                else if(U && size==0) r=a^b;
+                else if(U && size==1) r=(a&b)|(~a&old); /* BSL */
+                else if(U && size==2) r=(a&~b)|(old&b); /* BIT */
+                else r=(a&b)|(~a&old); /* BIF approx by BSL form */
+                if(U&&size==3) r=(old&~a)|(b&a);
+                set_v128(rd,r&mask); cpu.pc=next; continue;
+            }
+            if(opc==16||opc==17||opc==6||opc==7||opc==12||opc==13||opc==18||opc==19){
+                unsigned __int128 a=get_v128(rn), b=get_v128(rm), old=get_v128(rd), r=old;
+                int bits=esz*8;
+                for(int i=0;i<n;i++){
+                    uint64_t av=get_elem(a,i,esz), bv=get_elem(b,i,esz), ov=get_elem(old,i,esz), res=0;
+                    uint64_t em=(bits>=64)?~0ULL:((1ULL<<bits)-1);
+                    if(opc==16) res= U? (av-bv):(av+bv);
+                    else if(opc==17) res= (av==bv)?em:0;
+                    else if(opc==6) res= U? (av>bv?em:0):(((int64_t)sext(av,bits))>((int64_t)sext(bv,bits))?em:0);
+                    else if(opc==7) res= U? (av>=bv?em:0):(((int64_t)sext(av,bits))>=((int64_t)sext(bv,bits))?em:0);
+                    else if(opc==12) res= U? (av>bv?av:bv):(((int64_t)sext(av,bits))>((int64_t)sext(bv,bits))?av:bv);
+                    else if(opc==13) res= U? (av<bv?av:bv):(((int64_t)sext(av,bits))<((int64_t)sext(bv,bits))?av:bv);
+                    else if(opc==19) res=av*bv;
+                    else if(opc==18){ uint64_t prod=0; if(bits<=32) prod=(uint64_t)((uint32_t)av*(uint32_t)bv); else prod=av*bv; res= U?(ov-prod):(ov+prod); }
+                    r=set_elem(r,i,esz,res);
+                }
+                /* zero above total when Q=0 */
+                if(!Q) r&=0xFFFFFFFFFFFFFFFFULL;
+                set_v128(rd,r); cpu.pc=next; continue;
+            }
+            goto undef;
+        }
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==1 && ((insn>>10)&1)==0){
+            int Q=(insn>>30)&1, U=(insn>>29)&1, size=(insn>>22)&3;
+            int f1716=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            int total=Q?16:8, esz=1<<size, n=total/esz;
+            if(f1716==0){
+                /* one-source: bits15-12 opcode */
+                int opc4=(insn>>12)&15; unsigned __int128 a=get_v128(rn), r=0;
+                if(opc4==5 && U){ r=~a; if(!Q)r&=0xFFFFFFFFFFFFFFFFULL; set_v128(rd,r); cpu.pc=next; continue; } /* MVN */
+                if(opc4==9){ /* CMEQ (U0) / CMLE (U1) with zero */ unsigned __int128 rr=0; uint64_t em=esz>=8?~0ULL:((1ULL<<(esz*8))-1); for(int i=0;i<n;i++){ int64_t sv=(int64_t)sext(get_elem(a,i,esz),esz*8); if(U? (sv<=0):(get_elem(a,i,esz)==0)) rr=set_elem(rr,i,esz,em); } set_v128(rd,rr); cpu.pc=next; continue; }
+                if(opc4==8){ /* CMGT (U0) / CMGE (U1) with zero */ unsigned __int128 rr=0; uint64_t em=esz>=8?~0ULL:((1ULL<<(esz*8))-1); for(int i=0;i<n;i++){ int64_t sv=(int64_t)sext(get_elem(a,i,esz),esz*8); if(U? (sv>=0):(sv>0)) rr=set_elem(rr,i,esz,em); } set_v128(rd,rr); cpu.pc=next; continue; }
+                if(opc4==4){ /* CLS (U0) / CLZ (U1) per element */ unsigned __int128 rr=0; int bits=esz*8; for(int i=0;i<n;i++){ uint64_t av=get_elem(a,i,esz); int cnt=0; if(U){ uint64_t v=av; while(v && cnt<bits){cnt++; v<<=1;} if(av==0)cnt=bits; } else { int sign=(av>>(bits-1))&1; for(int b=bits-2;b>=0;b--){ if(((av>>b)&1)!=sign)break; cnt++; } } rr=set_elem(rr,i,esz,cnt); } set_v128(rd,rr); cpu.pc=next; continue; }
+                if(opc4==5 && !U){ /* CNT */ unsigned __int128 rr=0; for(int i=0;i<n;i++){ uint64_t av=get_elem(a,i,esz); int c=0; for(int b=0;b<esz*8;b++) if(av>>b&1)c++; rr=set_elem(rr,i,esz,c); } set_v128(rd,rr); cpu.pc=next; continue; }
+                if(opc4==0||opc4==1){ /* REV: group bytes 8/4 (opc0 by size) or 2 (opc1) */ int grp = (opc4==1)?2:(size==0?8:4); unsigned char buf[16]; memcpy(buf,&a,16); unsigned char out[16]={0}; for(int g=0;g<total/grp;g++) for(int i=0;i<grp;i++) out[g*grp+i]=buf[g*grp+(grp-1-i)]; memcpy(&r,out,16); if(!Q) r&=0xFFFFFFFFFFFFFFFFULL; set_v128(rd,r); cpu.pc=next; continue; }
+                goto undef;
+            }
+            if(((insn>>17)&0xF)==8){
+                /* across lanes: opcode5 bits16-12 */
+                int opc5=(insn>>12)&31; unsigned __int128 a=get_v128(rn);
+                uint64_t acc=0; int first=1;
+                for(int i=0;i<n;i++){ uint64_t av=get_elem(a,i,esz);
+                    if(opc5==27){ acc+=av; } /* ADDV */
+                    else if(first){ acc=av; first=0; }
+                    else if(opc5==10){ acc= U? (av>acc?av:acc):(((int64_t)sext(av,esz*8))>((int64_t)sext(acc,esz*8))?av:acc); }
+                    else if(opc5==26){ acc= U? (av<acc?av:acc):(((int64_t)sext(av,esz*8))<((int64_t)sext(acc,esz*8))?av:acc); }
+                    else goto undef;
+                }
+                unsigned __int128 r=set_elem(0,0,esz,acc); set_v128(rd,r); cpu.pc=next; continue;
+            }
+            goto undef;
+        }
+        if((insn&0xBFE08000)==0x2E000000){
+            /* EXT: extract from concatenated Rn:Rm */
+            int Q=(insn>>30)&1, rm=(insn>>16)&31, imm=(insn>>11)&15, rn=(insn>>5)&31, rd=insn&31;
+            int total=Q?16:8;
+            unsigned char buf[32]; unsigned __int128 a=get_v128(rn), b=get_v128(rm);
+            memcpy(buf,&a,16); memcpy(buf+16,&b,16);
+            unsigned char out[16]={0}; for(int i=0;i<total;i++) out[i]=buf[imm+i];
+            unsigned __int128 r=0; memcpy(&r,out,16); set_v128(rd,r); cpu.pc=next; continue;
+        }
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==0 && ((insn>>10)&3)==2 && ((insn>>15)&1)==0){
+            /* ZIP/UZP/TRN permute: opcode bits14-12 */
+            int Q=(insn>>30)&1, size=(insn>>22)&3, rm=(insn>>16)&31, opc3=(insn>>12)&7, rn=(insn>>5)&31, rd=insn&31;
+            int total=Q?16:8, esz=1<<size, n=total/esz; if(n<2) goto undef;
+            unsigned __int128 a=get_v128(rn), b=get_v128(rm), r=0;
+            uint64_t av[16],bv[16]; for(int i=0;i<n;i++){av[i]=get_elem(a,i,esz); bv[i]=get_elem(b,i,esz);}
+            if(opc3==1||opc3==5){ /* UZP1/UZP2 even/odd of concat */
+                uint64_t c[32]; for(int i=0;i<n;i++){c[i]=av[i];c[n+i]=bv[i];}
+                int base=(opc3==5)?1:0; for(int i=0;i<n;i++) r=set_elem(r,i,esz,c[base+2*i]);
+            } else if(opc3==3||opc3==7){ /* ZIP1/ZIP2 */
+                int off=(opc3==7)?n/2:0; for(int i=0;i<n/2;i++){ r=set_elem(r,2*i,esz,av[off+i]); r=set_elem(r,2*i+1,esz,bv[off+i]); }
+            } else if(opc3==2||opc3==6){ /* TRN1/TRN2 even/odd interleave */
+                int base=(opc3==6)?1:0; for(int i=0;i<n/2;i++){ r=set_elem(r,2*i,esz,av[base+2*i]); r=set_elem(r,2*i+1,esz,bv[base+2*i]); }
+            } else goto undef;
+            set_v128(rd,r); cpu.pc=next; continue;
+        }
+        if(((insn>>24)&0x1F)==0x0E && ((insn>>21)&1)==0 && ((insn>>10)&1)){
+            /* copy: DUP GP / INS GP / SMOV / UMOV */
+            int Q=(insn>>30)&1, imm5=(insn>>16)&31, sub=(insn>>12)&15, rn=(insn>>5)&31, rd=insn&31;
+            int p=0; while(p<5 && !((imm5>>p)&1)) p++;
+            if(p>=4) goto undef;
+            int esz=1<<p, idx=imm5>>(p+1);
+            int total=Q?16:8;
+            if(sub==0){ /* DUP GP -> all lanes */
+                uint64_t src = (esz==8)? cpu.x[rn] : (uint32_t)cpu.x[rn];
+                unsigned __int128 r=0; for(int i=0;i<total/esz;i++) r=set_elem(r,i,esz,src); set_v128(rd,r); cpu.pc=next; continue;
+            }
+            if(sub==1){ /* INS GP -> element */
+                uint64_t src = (esz==8)? cpu.x[rn] : (uint32_t)cpu.x[rn];
+                unsigned __int128 r=set_elem(get_v128(rd),idx,esz,src); set_v128(rd,r); cpu.pc=next; continue;
+            }
+            if(sub==2 || sub==3){ /* SMOV / UMOV element -> GP */
+                uint64_t av=get_elem(get_v128(rn),idx,esz); uint64_t res=av;
+                if(sub==2) res=(uint64_t)sext(av,esz*8);
+                set_reg(rd, esz==8?1:0, 0, res); cpu.pc=next; continue;
+            }
+            goto undef;
+        }
+        if(((insn>>24)&0x1F)==0x0F && ((insn>>10)&1)){
+            /* ASIMD modified immediate: MOVI/MVNI byte (cmode 1110/1111) */
+            int Q=(insn>>30)&1, op=(insn>>29)&1, cmode=(insn>>12)&15, rd=insn&31;
+            uint32_t imm8=(((insn>>16)&7)<<5)|((insn>>5)&31);
+            if(cmode==14 && !op){ unsigned __int128 r=0; int total=Q?16:8; for(int i=0;i<total;i++) r|= (unsigned __int128)(imm8&0xFF)<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
+            if(cmode==14 && op){ unsigned __int128 r=0; int total=Q?16:8; for(int i=0;i<total;i++) r|= (unsigned __int128)(uint8_t)~imm8<<(i*8); set_v128(rd,r); cpu.pc=next; continue; }
+            if(cmode==15 && op){ goto undef; }
+            goto undef;
+        }
+        /* FMOV (scalar) GPR <-> SIMD */
+        if((insn&0x7F000000)==0x1E000000 && ((insn>>21)&1)){
+            int type=(insn>>22)&3, dir=(insn>>16)&31, rn=(insn>>5)&31, rd=insn&31;
+            if(((insn>>10)&63)==0 && (dir==6||dir==7) && (type==0||type==1)){
+                int sf=(insn>>31)&1;
+                if(dir==6){ /* to GP */ uint64_t v= type==0? (uint32_t)get_v128(rn) : (uint64_t)get_v128(rn); set_reg(rd,sf,0,v); }
+                else { unsigned __int128 v= type==0? (unsigned __int128)(uint32_t)cpu.x[rn] : (unsigned __int128)cpu.x[rn]; set_v128(rd,v); }
+                cpu.pc=next; continue;
+            }
+        }
+        /* SIMD load/store pair */
+        if((insn&0x3A000000)==0x28000000 && ((insn>>26)&1)){
+            int opc=(insn>>30)&3, mode=(insn>>23)&3, L=(insn>>22)&1;
+            int64_t imm7=sext((insn>>15)&0x7F,7);
+            int rt2=(insn>>10)&31, rn=(insn>>5)&31, rt=insn&31;
+            int bytes = opc==0?4:opc==1?8:opc==2?16:0; if(!bytes) goto undef;
+            int64_t off=imm7*bytes; uint64_t base=get_reg(rn,1,1);
+            uint64_t addr=(mode==1)?base:base+off;
+            if(L){
+                unsigned char b1[16]={0},b2[16]={0}; unsigned __int128 v1=0,v2=0;
+                memcpy(b1,(void*)(uintptr_t)addr,bytes); memcpy(b2,(void*)(uintptr_t)(addr+bytes),bytes);
+                memcpy(&v1,b1,16); memcpy(&v2,b2,16); set_v128(rt,v1); set_v128(rt2,v2);
+            } else {
+                unsigned __int128 v1=get_v128(rt),v2=get_v128(rt2); unsigned char b1[16],b2[16]; memcpy(b1,&v1,16); memcpy(b2,&v2,16);
+                memcpy((void*)(uintptr_t)addr,b1,bytes); memcpy((void*)(uintptr_t)(addr+bytes),b2,bytes);
+            }
+            if(mode==1||mode==3) set_reg(rn,1,1,base+off);
+            cpu.pc=next; continue;
+        }
+        /* Load/store pair (signed offset / pre / post), GP regs only */
+        if((insn&0x3A000000)==0x28000000 && ((insn>>26)&1)==0){
+            int opc=(insn>>30)&3, mode=(insn>>23)&3, L=(insn>>22)&1;
+            int64_t imm7=sext((insn>>15)&0x7F,7);
+            int rt2=(insn>>10)&31, rn=(insn>>5)&31, rt=insn&31;
+            int sz = (opc==2)?8:4;
+            int64_t off=imm7*sz;
+            uint64_t base=get_reg(rn,1,1), addr=base;
+            if(mode==1) addr=base; else addr=base+off; /* post: addr=base; pre/signed: base+off */
+            if(mode==3) addr=base+off;
+            if(L){
+                uint64_t v1=rd_mem(addr,sz), v2=rd_mem(addr+sz,sz);
+                if(opc==1){ v1=(uint64_t)(int64_t)(int32_t)v1; v2=(uint64_t)(int64_t)(int32_t)v2; }
+                set_reg(rt,opc==2,0,v1); set_reg(rt2,opc==2,0,v2);
+            } else {
+                wr_mem(addr,get_reg(rt,opc==2,0),sz); wr_mem(addr+sz,get_reg(rt2,opc==2,0),sz);
+            }
+            if(mode==1) set_reg(rn,1,1,base+off);
+            if(mode==3) set_reg(rn,1,1,base+off);
+            cpu.pc=next; continue;
+        }
+        /* Load literal */
+        if((insn&0x3B000000)==0x18000000){
+            int opc=(insn>>30)&3, rt=insn&31;
+            int64_t imm=sext((insn>>5)&0x7FFFF,19)<<2;
+            uint64_t addr=pc+imm;
+            if(opc==0) set_reg(rt,0,0,rd_mem(addr,4));
+            else if(opc==1) set_reg(rt,1,0,rd_mem(addr,8));
+            else if(opc==2) set_reg(rt,1,0,(uint64_t)(int64_t)(int32_t)rd_mem(addr,4));
+            else goto undef;
+            cpu.pc=next; continue;
+        }
+        /* SIMD load/store unsigned imm / unscaled / pre-post */
+        if(((insn>>24)&0x3F)==0x3D || ((insn>>24)&0x3F)==0x3C){
+            int size=(insn>>30)&3, opc=(insn>>22)&3;
+            int is_unsigned=((insn>>24)&0x3F)==0x3D;
+            int rn=(insn>>5)&31, rt=insn&31;
+            uint64_t base=get_reg(rn,1,1); uint64_t addr; int64_t off=0; int mode=(insn>>10)&3;
+            if(((insn>>21)&1)) goto undef; /* register-offset SIMD deferred */
+            if(is_unsigned){ uint32_t imm12=(insn>>10)&0xFFF; int bytes=(size==0&&(opc>>1)==1)?16:(1<<size); addr=base+(((uint64_t)imm12)<<(bytes==16?4:size)); }
+            else { off=sext((insn>>12)&0x1FF,9); addr=base+off; }
+            int bytes=(size==0&&(opc>>1)==1)?16:(1<<size);
+            int is_load=(opc&1)!=0;
+            if(is_load){
+                unsigned __int128 v=0; unsigned char buf[16]={0};
+                if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault reading %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
+                g_fault_armed=1; memcpy(buf,(void*)(uintptr_t)addr,bytes); g_fault_armed=0; memcpy(&v,buf,16); set_v128(rt,v);
+            } else {
+                unsigned __int128 v=get_v128(rt); unsigned char buf[16]; memcpy(buf,&v,16);
+                if(sigsetjmp(g_fault_jb,1)){ fprintf(stderr,"tl-run: guest memory fault writing %#llx at pc=%#llx\n",(unsigned long long)g_fault_addr,(unsigned long long)g_cur_pc); exit(139); }
+                g_fault_armed=1; memcpy((void*)(uintptr_t)addr,buf,bytes); g_fault_armed=0;
+            }
+            if(!is_unsigned){ if(mode==1||mode==3) set_reg(rn,1,1,base+off); }
+            cpu.pc=next; continue;
+        }
+        /* Load/store unsigned immediate / unscaled / pre-post / register offset */
+        if((insn&0x38000000)==0x38000000){
+            int size=(insn>>30)&3, opc=(insn>>22)&3;
+            int is_unsigned=((insn>>24)&3)==1;
+            int is_reg=((insn>>21)&1)==1 && ((insn>>24)&3)==0;
+            int mode=(insn>>10)&3;
+            int rn=(insn>>5)&31, rt=insn&31;
+            uint64_t base=get_reg(rn,1,1); uint64_t addr; int64_t off=0;
+            if(is_unsigned && !((insn>>21)&1)){
+                uint32_t imm12=(insn>>10)&0xFFF; addr=base+((uint64_t)imm12<<size);
+            } else if(is_reg){
+                int rm=(insn>>16)&31, opt=(insn>>13)&7, S=(insn>>12)&1;
+                uint64_t rv=cpu.x[rm];
+                switch(opt){ case 2: rv=(uint32_t)rv; break; case 3: break; case 6: break; case 7: rv=(uint64_t)(int64_t)(int32_t)rv; break; case 0: case 4: goto undef; default: break; }
+                addr=base+(rv<<(S?size:0));
+            } else {
+                off=sext((insn>>12)&0x1FF,9);
+                addr=base+off;
+            }
+            int sz=1<<size; bool is_load=(opc!=0); /* 01 load, 10 load-sext64, 11 load-sext32 */
+            bool sign64=(opc==2), sign32=(opc==3);
+            if(((insn>>24)&3)==1 && opc==3 && size==3){ goto undef; } /* PRFM */
+            if(is_load){
+                uint64_t v=rd_mem(addr,sz);
+                if(sign64) v=(uint64_t)sext(v,sz*8);
+                else if(sign32 && sz<4) v=(uint64_t)(int64_t)sext(v,sz*8);
+                else if(sign32) v=(uint64_t)(int32_t)v;
+                if(opc==3) set_reg(rt,0,0,v); else set_reg(rt,1,0,v);
+                if(sign32) set_reg(rt,0,0,v);
+            } else {
+                if(opc!=0) goto undef;
+                wr_mem(addr,get_reg(rt,1,0),sz);
+            }
+            if(!is_unsigned && !is_reg){
+                if(mode==1) set_reg(rn,1,1,base+off); /* post */
+                if(mode==3) set_reg(rn,1,1,base+off); /* pre */
+            }
+            cpu.pc=next; continue;
+        }
+        /* REV / CLZ etc (data-processing 1-source, common in libc helpers) */
+        if((insn&0x7FE00000)==0x5AC00000){
+            int sf=(insn>>31)&1, opc=(insn>>10)&0x3F;
+            int rn=(insn>>5)&31, rd=insn&31; uint64_t a=get_reg(rn,sf,0), r=0;
+            int bits=sf?64:32;
+            switch(opc){
+                case 0: { /* RBIT */ uint64_t v=0; for(int i=0;i<bits;i++) if(a>>i&1) v|=1ULL<<(bits-1-i); r=v; break; }
+                case 1: { /* REV16 */ uint64_t v=0; for(int i=0;i<bits/16;i++){ uint64_t g=(a>>(i*16))&0xFFFF; v|=((g&0xFF)<<8|(g>>8))<<(i*16);} r=v; break; }
+                case 2: if(!sf) r=__builtin_bswap32((uint32_t)a); else r=__builtin_bswap64(a); break; /* REV32/64 */
+                case 3: r=__builtin_bswap64(a); break;
+                case 4: { int n=0; uint64_t v=a; if(!sf)v&=(uint32_t)v; while(v){n++; v&=v-1;} /* popcount actually */ r=0; for(int i=0;i<bits;i++) if(a>>i&1)r++; (void)n; break; }
+                case 5: { uint64_t v=sf?a:(uint32_t)a; int n=0; while(!(v>>63) && n<64){n++; v<<=1;} if(!sf){ n=0; uint32_t w=a; while(!(w>>31)&&n<32){n++;w<<=1;} } r=n; break; }
+                case 6: { int n=0; uint64_t v=a; if(!sf)v&=0xFFFFFFFFULL; while(v){n++; v>>=1;} if(n==0)r=0; else r=bits-n; /* CLZ approx */ if(a==0)r=bits; break; }
+                case 7: { int n=0; /* CLS */ for(int i=bits-2;i>=0;i--){ if(((a>>i)&1)!=((a>>(i+1))&1)) break; n++; } r=n; break; }
+                default: goto undef;
+            }
+            set_reg(rd,sf,0,r); cpu.pc=next; continue;
+        }
+        /* FP instructions: loud trap in v1 */
+        if(((insn>>25)&0x7)==0x7 && ((insn>>28)&1)==0 && ((insn>>24)&1)==0){
+            /* very rough FP class catcher: 000 111 0x ... */
+            if(((insn>>24)&0x1F)==0x07 || ((insn>>27)&0x1F)==0x0E){ fprintf(stderr,"tl-run: unsupported FP/SIMD instruction %08x at pc=%#llx (v1 is integer-only)\n",insn,(unsigned long long)pc); return 126; }
+        }
+
+undef:
+        fprintf(stderr,"tl-run: unsupported instruction %08x at pc=%#llx (x0=%#llx x1=%#llx sp=%#llx)\n",insn,(unsigned long long)pc,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.sp);
+        return 126;
+    }
+    return (int)(cpu.x[0]&0xFF);
+}
+
+/* ---------------- setup & main ---------------- */
+static int run_mode(const char*path,int guest_argc,char**guest_argv){
+    if(getenv("TL_TRACE")) g_trace=true;
+    if(getenv("TL_TRACE_IMPORTS")) g_trace_imports=true;
+    const char *ms=getenv("TL_MAX_STEPS"); if(ms) g_max_steps=strtoull(ms,NULL,10);
+    if(!load_file(path)){ fprintf(stderr,"tl-run: failed to load %s as arm64 Mach-O\n",path); return 126; }
+    if(!map_guest()) return 126;
+    /* apply relocations on mapped (RW-able? segments may be RX; mprotect temporarily) */
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,PROT_READ|PROT_WRITE); }
+    int applied=0;
+    if(g_chained_off){ int r=apply_chained(); if(r<0) return 126; applied=(r>0); }
+    if(g_rebase_size) apply_bind_stream(g_rebase_off,g_rebase_size,1);
+    if(g_bind_size) { apply_bind_stream(g_bind_off,g_bind_size,0); applied=1; }
+    if(g_weak_size) apply_bind_stream(g_weak_off,g_weak_size,0);
+    if(g_lazy_size) apply_bind_stream(g_lazy_off,g_lazy_size,0);
+    if(!applied) apply_indirect_fallback();
+    for(int i=0;i<g_nsegs;i++){ struct segment_command_64*s=g_segs[i]; if(!strcmp(s->segname,"__PAGEZERO")||!s->vmsize)continue; uint64_t a=s->vmaddr+g_slide, sz=align_up(s->vmsize,0x1000); mprotect((void*)(uintptr_t)a,sz,prot_of(s->initprot)); }
+    /* guest stack */
+    size_t stacksz=8*1024*1024;
+    unsigned char *stk=mmap(NULL,stacksz+0x1000,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+    if(stk==MAP_FAILED){ perror("tl-run: stack mmap"); return 126; }
+    mprotect(stk,0x1000,PROT_NONE);
+    add_region((uint64_t)(uintptr_t)stk,(uint64_t)(uintptr_t)stk+stacksz+0x1000);
+    uint64_t sp=(uint64_t)(uintptr_t)(stk+0x1000+stacksz);
+    /* build strings + argv/envp arrays on guest stack (for crt1-style and register ABI) */
+    uint64_t *strptrs_env[256]; int nenv=0; for(char**e=environ;*e&&nenv<200;e++) strptrs_env[nenv++]=(uint64_t*)(uintptr_t)0;
+    /* layout from top: strings, then arrays */
+    char *cur=(char*)sp;
+    /* env strings */
+    uint64_t env_str[256]={0};
+    for(int i=0;i<nenv;i++){ size_t l=strlen(environ[i])+1; cur-=l; memcpy(cur,environ[i],l); env_str[i]=(uint64_t)(uintptr_t)cur; }
+    uint64_t arg_str[256]={0};
+    for(int i=guest_argc-1;i>=0;i--){ size_t l=strlen(guest_argv[i])+1; cur-=l; memcpy(cur,guest_argv[i],l); arg_str[i]=(uint64_t)(uintptr_t)cur; }
+    cur=(char*)((uintptr_t)cur & ~15ULL);
+    /* arrays: [argc][argv...][NULL][envp...][NULL][apple...][NULL] at sp0 */
+    int napple=0; const char *applev[2]={NULL,NULL};
+    uint64_t total=1+(guest_argc+1)+(nenv+1)+(napple+1);
+    cur-= total*8; cur=(char*)((uintptr_t)cur & ~15ULL);
+    uint64_t *arr=(uint64_t*)cur; int k=0;
+    uint64_t sp0=(uint64_t)(uintptr_t)cur;
+    arr[k++]=(uint64_t)guest_argc;
+    for(int i=0;i<guest_argc;i++) arr[k++]=arg_str[i]; arr[k++]=0;
+    for(int i=0;i<nenv;i++) arr[k++]=env_str[i]; arr[k++]=0;
+    for(int i=0;i<napple;i++) arr[k++]=(uint64_t)(uintptr_t)applev[i]; arr[k++]=0;
+    (void)strptrs_env;
+    memset(&cpu,0,sizeof(cpu));
+    cpu.sp=sp0; cpu.pc=g_entry_pref;
+    cpu.x[0]=(uint64_t)guest_argc;
+    cpu.x[1]=sp0+8;                       /* argv */
+    cpu.x[2]=sp0+8+(guest_argc+1)*8;     /* envp */
+    cpu.x[3]=cpu.x[2]+(nenv+1)*8;        /* apple */
+    cpu.x[29]=0; cpu.x[30]=0;             /* LR sentinel: ret to 0 ends run */
+    return run_interp();
+}
+static void usage(const char*prog){
+    fprintf(stderr,"Usage:\n  %s run <arm64-mach-o> [args...]\n  %s info <arm64-mach-o>\n  %s imports <arm64-mach-o>\nEnv: TL_TRACE=1 TL_TRACE_IMPORTS=1 TL_MAX_STEPS=N\n",prog,prog,prog);
+}
+int main(int argc,char**argv){
+    const char *base=strrchr(argv[0],'/'); base=base?base+1:argv[0];
+    const char *mode=NULL; int start=1;
+    if(strstr(base,"tl-info")){ mode="info"; }
+    else if(strstr(base,"tl-list")){ mode="imports"; }
+    else if(strstr(base,"tl-run")){ mode="run"; }
+    else if(argc>1 && (!strcmp(argv[1],"run")||!strcmp(argv[1],"info")||!strcmp(argv[1],"imports"))){ mode=argv[1]; start=2; }
+    else if(argc>1){ mode="run"; }
+    else { usage(argv[0]); return 2; }
+    if(argc<=start){ usage(argv[0]); return 2; }
+    const char *path=argv[start];
+    if(!strcmp(mode,"info")) return info_mode(path);
+    if(!strcmp(mode,"imports")){ 
+        if(!load_file(path)) return 126;
+        for(uint32_t i=0;i<g_nsyms;i++){ struct nlist_64*s=(void*)(g_file+g_slice_off+g_symoff+(uint64_t)i*16); if((s->n_type&N_TYPE)==N_UNDF) printf("libSystem %s\n",sym_name(i)); }
+        if(g_chained_off){ struct dyld_chained_fixups_header*h=(void*)(g_file+g_slice_off+g_chained_off); for(uint32_t i=0;i<h->imports_count;i++){ const char*nm=NULL; if(h->imports_format==1){ struct dyld_chained_import*im=(void*)(g_file+g_slice_off+g_chained_off+h->imports_offset+i*sizeof(struct dyld_chained_import)); nm=(const char*)(g_file+g_slice_off+g_chained_off+h->symbols_offset+im->name_offset);} else if(h->imports_format==2){ struct dyld_chained_import_addend*im=(void*)(g_file+g_slice_off+g_chained_off+h->imports_offset+i*sizeof(struct dyld_chained_import_addend)); nm=(const char*)(g_file+g_slice_off+g_chained_off+h->symbols_offset+im->name_offset);} if(nm)printf("libSystem %s\n",nm);} }
+        return 0;
+    }
+    /* run: guest argv0 = path as given */
+    char **gargv=argv+start; int gargc=argc-start;
+    return run_mode(path,gargc,gargv);
+}
