@@ -10,6 +10,34 @@ Run **Apple Silicon (arm64) Mach-O CLI binaries on an Intel x86_64 Mac** — the
 4. Interprets AArch64 (integer core, branches, load/store incl. pairs, DP-1/2/3, bitfield aliases, scalar FP single/double — `fadd/fsub/fmul/fdiv/fmax/fmin/fnmul`, `fabs/fneg/fsqrt`, `fcvt` precision, `scvtf/ucvtf/fcvtz*` conversions, `fcmp/fcsel`, `fmadd` family, `fmov` immediate — and a NEON subset: vector load/store, three-same logic/add/sub/compare/shifts, three-different long ops, EXT/ZIP/UZP/TRN, DUP/INS/UMOV/SMOV (incl. scalar INS), MOVI/MVNI, shift-by-immediate, vector FP arithmetic/conversions, across-lanes reductions, FMOV GPR↔SIMD).
 5. When guest code branches into an imported symbol (via the usual `__stubs` → GOT pattern), marshals Darwin AAPCS64 arguments to x86_64 SysV (including Darwin variadics, which pass all varargs on the stack; floating-point arguments follow the separate FP register bank, so `printf("%f")` and libm calls like `sqrt/pow/floor` work), calls the host function natively, and resumes at LR.
 
+## Homebrew (Intel Macs)
+
+```sh
+# register a local tap from this repo (tap dir + matching git remote name),
+# or create a fork named homebrew-amdora on GitHub and `brew tap` that:
+mkdir -p "$(brew --repository)/Library/Taps/flakesonnix/homebrew-amdora"
+cp -R . "$(brew --repository)/Library/Taps/flakesonnix/homebrew-amdora/"
+git -C "$(brew --repository)/Library/Taps/flakesonnix/homebrew-amdora" \
+  remote set-url origin git@github.com:flakesonnix/homebrew-amdora.git
+brew tap flakesonnix/amdora
+brew install --build-from-source flakesonnix/amdora/amdora
+```
+
+Installed binaries: `tl`, `tl-run`, `tl-info`, `tl-list-imports` (in `$(brew --prefix)/bin`).
+
+### Running Homebrew arm64 bottles under tl
+
+Extract an arm64 bottle tarball (e.g. `arm64_sequoia` from ghcr) and run its
+executables through tl — verified with GNU `hello` 2.12.3:
+
+```sh
+tl-run /path/to/extracted/hello/2.12.3/bin/hello   # -> Hello, world!
+```
+
+Note: bottles whose binaries link Homebrew libraries by absolute/arm64
+`@rpath` paths will not find those libraries this way (host resolution is
+flat against the host's x86_64 libraries); libSystem-only tools work today.
+
 ## Build & test
 
 Requires macOS + Xcode Command Line Tools on an Intel Mac (host tool is built `-arch x86_64`).

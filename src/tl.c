@@ -97,6 +97,7 @@ static const char *variadic_fixed(const char*n,int*fixed){
         {"scanf",1},{"fscanf",2},{"sscanf",2},{"syslog",2},{"open",2},{"openat",3},
         {"execl",1},{"execle",1},{"execlp",1},{"fcntl",2},{"ioctl",3},
         {"err",2},{"warn",1},{"errx",2},{"warnx",1},{"printf_chk",5},{"__printf_chk",5},
+        {"wprintf",1},{"fwprintf",2},{"swprintf",3},
     };
     for(unsigned i=0;i<sizeof(T)/sizeof(T[0]);i++) if(!strcmp(n,T[i].n)){ *fixed=T[i].f; return T[i].n; }
     return NULL;
@@ -715,7 +716,54 @@ static bool try_msgsend(const char*name,void*fn){
     cpu.pc=strip_pac(cpu.x[30]);
     return true;
 }
+/* ---- guest atexit/__cxa_atexit handling (never register guest fns with host) ---- */
+typedef struct AtexitNode { uint64_t fn, arg, dso; struct AtexitNode *next; } AtexitNode;
+static AtexitNode *g_atexit_list=NULL;
+static pthread_mutex_t g_atexit_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local unsigned char *g_handler_stack=NULL;
+static void atexit_push(uint64_t fn,uint64_t arg,uint64_t dso){
+    AtexitNode *n=malloc(sizeof(*n)); n->fn=fn; n->arg=arg; n->dso=dso;
+    pthread_mutex_lock(&g_atexit_lock); n->next=g_atexit_list; g_atexit_list=n; pthread_mutex_unlock(&g_atexit_lock);
+}
+static void run_guest_handler(uint64_t fn,uint64_t arg){
+    if(!g_handler_stack){
+        size_t ssz=8*1024*1024;
+        g_handler_stack=mmap(NULL,ssz,PROT_READ|PROT_WRITE,MAP_ANON|MAP_PRIVATE,-1,0);
+        if(g_handler_stack==MAP_FAILED){ g_handler_stack=NULL; return; }
+    }
+    Cpu saved; memcpy(&saved,&cpu,sizeof(cpu));
+    memset(&cpu,0,sizeof(cpu));
+    cpu.sp=((uint64_t)(uintptr_t)g_handler_stack+8*1024*1024) & ~15ULL;
+    cpu.pc=fn; cpu.x[0]=arg; cpu.x[30]=0;
+    (void)run_interp();
+    memcpy(&cpu,&saved,sizeof(cpu));
+}
+static void drain_atexit_filtered(uint64_t dso_filter){
+    for(;;){
+        AtexitNode *node=NULL;
+        pthread_mutex_lock(&g_atexit_lock);
+        AtexitNode **pp=&g_atexit_list;
+        while(*pp){
+            if(dso_filter==0 || (*pp)->dso==dso_filter){ node=*pp; *pp=node->next; break; }
+            pp=&(*pp)->next;
+        }
+        pthread_mutex_unlock(&g_atexit_lock);
+        if(!node) break;
+        run_guest_handler(node->fn,node->arg);
+        free(node);
+    }
+}
 static void host_call_dispatch(const char*name,void*fn){
+    if(!strcmp(name,"atexit")){ atexit_push(cpu.x[0],0,0); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
+    if(!strcmp(name,"__cxa_atexit")){ atexit_push(cpu.x[0],cpu.x[1],cpu.x[2]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
+    if(!strcmp(name,"__cxa_finalize")){ drain_atexit_filtered(cpu.x[0]); cpu.x[0]=0; cpu.pc=strip_pac(cpu.x[30]); return; }
+    if(!strcmp(name,"exit")){
+        int code=(int)(int32_t)cpu.x[0];
+        drain_atexit_filtered(0);
+        fflush(NULL);
+        _exit(code);
+    }
+    if(!strcmp(name,"_exit")||!strcmp(name,"_Exit")){ _exit((int)(int32_t)cpu.x[0]); }
     if(!strcmp(name,"objc_msgSend")||!strcmp(name,"objc_msgSend_stret")||!strcmp(name,"objc_msgSendSuper")||!strcmp(name,"objc_msgSendSuper_stret")){
         if(try_msgsend(name,fn)) return;
     }
@@ -1848,7 +1896,11 @@ static int run_mode(const char*path,int guest_argc,char**guest_argv){
     cpu.x[2]=sp0+8+(guest_argc+1)*8;     /* envp */
     cpu.x[3]=cpu.x[2]+(nenv+1)*8;        /* apple */
     cpu.x[29]=0; cpu.x[30]=0;             /* LR sentinel: ret to 0 ends run */
-    return run_interp();
+    {
+        int rc=run_interp();
+        if(rc>=0 && cpu.pc==0) drain_atexit_filtered(0);
+        return rc;
+    }
 }
 static void usage(const char*prog){
     fprintf(stderr,"Usage:\n  %s run <arm64-mach-o> [args...]\n  %s info <arm64-mach-o>\n  %s imports <arm64-mach-o>\nEnv: TL_TRACE=1 TL_TRACE_IMPORTS=1 TL_MAX_STEPS=N\n",prog,prog,prog);
