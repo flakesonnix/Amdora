@@ -1152,7 +1152,7 @@ int run_interp(void){
         }
 
 undef:
-        fprintf(stderr,"tl-run: unsupported instruction %08x at pc=%#llx (x0=%#llx x1=%#llx sp=%#llx)\n",insn,(unsigned long long)pc,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.sp);
+        fprintf(stderr,"tl-run: unsupported instruction %08x at pc=%#llx (x0=%#llx x1=%#llx sp=%#llx lr=%#llx x19=%#llx x20=%#llx)\n",insn,(unsigned long long)pc,(unsigned long long)cpu.x[0],(unsigned long long)cpu.x[1],(unsigned long long)cpu.sp,(unsigned long long)cpu.x[30],(unsigned long long)cpu.x[19],(unsigned long long)cpu.x[20]);
         return 126;
     }
     return (int)(cpu.x[0]&0xFF);

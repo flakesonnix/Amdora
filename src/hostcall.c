@@ -40,6 +40,7 @@ uint64_t guest_sym_lookup(const char *name){
 }
 GuestSym *g_dl_capture=NULL; int g_dl_capture_n=0, g_dl_capture_cap=0, g_dl_capture_on=0;
 void guest_sym_add(const char *name,uint64_t addr){
+    if(getenv("TL_TRACE_DL")&&strstr(name,"ensureSlot")) fprintf(stderr,"tl-run: sym_add ensureSlot name=%s addr=%#llx existing=%#llx\n",name,(unsigned long long)addr,(unsigned long long)guest_sym_lookup(name));
     if(!addr) return;
     if(g_dl_capture_on){
         if(g_dl_capture_n>=g_dl_capture_cap){ g_dl_capture_cap=g_dl_capture_cap?g_dl_capture_cap*2:256; g_dl_capture=realloc(g_dl_capture,g_dl_capture_cap*sizeof(GuestSym)); }
@@ -56,10 +57,12 @@ void guest_sym_add(const char *name,uint64_t addr){
     g_guest_syms[g_nguest_syms].addr=addr;
     g_nguest_syms++;
     unsigned h=guest_sym_hash(name);
+    int inserted=0;
     for(int probe=0;probe<1024;probe++){
         unsigned pos=(h+probe)&(GUEST_SYM_HASH_SIZE-1);
-        if(g_guest_hash[pos]<0){ g_guest_hash[pos]=slot; break; }
+        if(g_guest_hash[pos]<0){ g_guest_hash[pos]=slot; inserted=1; break; }
     }
+    if(!inserted&&getenv("TL_TRACE_DL")) fprintf(stderr,"tl-run: sym_add HASH INSERT FAILED name=%.80s nguest=%d\n",name,g_nguest_syms);
 }
 void* g_libhandles[32];
 char *g_guest_exec_path=NULL;

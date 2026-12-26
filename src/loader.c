@@ -283,6 +283,20 @@ static const unsigned char* trie_uleb(const unsigned char*p,const unsigned char*
     while(p<end){ unsigned char b=*p++; r|=(uint64_t)(b&0x7F)<<sh; if(!(b&0x80)){ *v=r; return p; } sh+=7; if(sh>63) break; }
     *v=r; return p;
 }
+static char *g_reexp_names[16384]; static char *g_reexp_imports[16384]; static int g_nreexp=0;
+static void resolve_reexports(void){
+    for(int i=0;i<g_nreexp;i++){
+        if(!g_reexp_names[i]) continue;
+        const char *imp=g_reexp_imports[i];
+        uint64_t a=guest_sym_lookup(imp);
+        if(!a&&imp[0]!='_'){
+            char tmp[1024]; snprintf(tmp,sizeof(tmp),"_%s",imp);
+            a=guest_sym_lookup(tmp);
+        }
+        if(!a&&imp[0]=='_') a=guest_sym_lookup(imp+1);
+        if(a) guest_sym_add(g_reexp_names[i],a);
+    }
+}
 static void trie_walk(const unsigned char*trie,size_t sz,size_t node_off,char*prefix,size_t plen,uint64_t image_actual){
     if(node_off>=sz) return;
     const unsigned char*end=trie+sz;
@@ -292,10 +306,18 @@ static void trie_walk(const unsigned char*trie,size_t sz,size_t node_off,char*pr
     if(term_size>0){
         const unsigned char*q=term_start; uint64_t flags=0,addr=0;
         q=trie_uleb(q,end,&flags);
-        if(flags&0x10){ uint64_t stub=0,res=0; q=trie_uleb(q,end,&stub); q=trie_uleb(q,end,&res); addr=stub; }
-        else q=trie_uleb(q,end,&addr);
         prefix[plen]=0;
-        guest_sym_add(prefix,image_actual+addr);
+        if(flags&0x08){ /* REEXPORT: ordinal + import name instead of address.
+                           Defer: target image may not be loaded yet. */
+            uint64_t ordinal=0; q=trie_uleb(q,end,&ordinal);
+            if(g_nreexp<16384){
+                g_reexp_names[g_nreexp]=strdup(prefix);
+                g_reexp_imports[g_nreexp]=strdup((const char*)q);
+                g_nreexp++;
+            }
+        }
+        else if(flags&0x10){ uint64_t stub=0,res=0; q=trie_uleb(q,end,&stub); q=trie_uleb(q,end,&res); addr=stub; guest_sym_add(prefix,image_actual+addr); }
+        else { q=trie_uleb(q,end,&addr); guest_sym_add(prefix,image_actual+addr); }
     }
     const unsigned char*cp=term_start+term_size;
     if(cp>=end) return;
@@ -544,6 +566,7 @@ void load_guest_deps(const char*exec_path){
         }
         free(cand);
     }
+    resolve_reexports();
     for(int i=0;i<g_nsnaps;i++) dep_phase2(dep_snaps[i]);
     /* dependencies-first: reverse load order */
     for(int i=g_nsnaps-1;i>=0;i--){
@@ -589,6 +612,7 @@ uint64_t guest_load_image_at_runtime(const char *path){
     LoaderSnap *snaps[32]; int nsnaps=0;
     char *visited[32]; int nvis=0;
     if(!rt_recurse(path,snaps,&nsnaps,visited,&nvis,0,1,exec_dir,root)) return 0;
+    resolve_reexports();
     uint64_t actual=snaps[0]->image_actual;
     for(int i=nsnaps-1;i>=0;i--){
         if(!dep_phase2(snaps[i])){
